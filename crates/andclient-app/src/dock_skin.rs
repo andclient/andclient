@@ -336,20 +336,20 @@ fn quarter_circle_to(
     path.cubic_bezier_to(to, from + (corner - from) * K, to + (corner - to) * K);
 }
 
-/// Paints an active tab with BOTH smooth rounded top corners AND smooth concave
-/// outward-flaring bottom corners meeting the continuous 1px baseline.
-/// Uses the exact same fill color (`cx.theme().tab_active`) as every panel body!
+/// Paints an active tab flush with the top edge (zero top gap on ALL tabs!) with smooth
+/// rounded top corners AND smooth concave outward-flaring bottom corners meeting the 1px baseline.
+/// Uses the exact same fill color (`cx.theme().tab_active`) as every panel body.
 fn active_tab_curve_shape(is_first: bool, curve: Pixels, bg: Hsla, line_col: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let left = bounds.origin.x;
             let right = left + bounds.size.width;
-            let top = bounds.origin.y + if is_first { px(0.) } else { px(3.) };
+            let top = bounds.origin.y;
             let bottom = bounds.origin.y + bounds.size.height;
             let h = (bottom - top).max(px(12.));
-            let c = curve.min(h * 0.28).max(px(4.)).min(bounds.size.width * 0.22);
-            let top_r = curve.min(h * 0.28).max(px(4.)).min(bounds.size.width * 0.22);
+            let c = curve.min(h * 0.28).max(px(4.)).min(bounds.size.width * 0.18);
+            let top_r = curve.min(h * 0.28).max(px(4.)).min(bounds.size.width * 0.18);
             let y_base = bottom - px(0.5);
             let y_top = top + px(0.5);
 
@@ -538,8 +538,8 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
                                         div()
                                             .absolute()
                                             .right_0()
-                                            .top(px(10.))
-                                            .bottom(px(11.))
+                                            .top(px(7.))
+                                            .bottom(px(8.))
                                             .w(px(1.))
                                             .bg(line_col.opacity(0.45)),
                                     )
@@ -547,7 +547,7 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
                         })
                 })
                 .when(!volcano, |el| {
-                    el.h(px(26.))
+                    el.h(px(22.))
                         .px_2p5()
                         .rounded_md()
                         .border_1()
@@ -587,7 +587,7 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
                 let close_btn = div()
                     .id(SharedString::from(format!("wb-tab-x-{}-{}", group.node().as_u64(), ix)))
                     .relative()
-                    .size(px(16.))
+                    .size(px(15.))
                     .rounded_sm()
                     .flex()
                     .items_center()
@@ -610,7 +610,7 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
         h_flex()
             .id(("wb-tab-bar", group.node().as_u64()))
             .w_full()
-            .h(px(34.))
+            .h(px(28.))
             .bg(strip_bg)
             .items_end()
             .child(

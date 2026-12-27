@@ -1,6 +1,7 @@
 //! Shared workbench state: registry, live DB session pool tracker, full schema hierarchy cache,
 //! Volcano Cobalt theme tokens, focus ring tracking, layout customization, logs, and marketplace sync.
 
+use crate::workspace_store::WorkspaceStores;
 use andclient_core::{
     ConnProfile, DatabaseSchemaInfo, DbSession, DensityPreset, InstallError, InstalledPackage,
     PackageManifest, QueryResult, RegistryState, ReleaseManifest, SessionState, TableInfo,
@@ -371,6 +372,7 @@ pub struct WorkbenchStore {
     pub latest_release: Option<ReleaseManifest>,
     pub release_status: String,
     pub last_query_summary: String,
+    pub workspaces: WorkspaceStores,
 }
 
 impl WorkbenchStore {
@@ -457,6 +459,7 @@ impl WorkbenchStore {
             latest_release: None,
             release_status: format!("Current version: v{}", env!("CARGO_PKG_VERSION")),
             last_query_summary: "Ready".to_string(),
+            workspaces: WorkspaceStores::load(),
         }
     }
 
@@ -740,6 +743,16 @@ mod tests {
             latest_release: None,
             release_status: String::new(),
             last_query_summary: String::new(),
+            workspaces: WorkspaceStores {
+                tags: crate::workspace_store::TagsStore::default(),
+                sql: crate::workspace_store::SqlWorkspace::default(),
+                terminal: crate::workspace_store::TerminalWorkspace::default(),
+                api: crate::workspace_store::ApiWorkspace::default(),
+                terminal_sessions: Vec::new(),
+                active_terminal_id: None,
+                active_api_request_id: None,
+                active_sql_script_id: None,
+            },
         };
 
         assert_eq!(store.total_active_sessions(), 0);

@@ -1,10 +1,16 @@
 //! Core editor, data grid, API client, welcome, inspector, output, problems, and MCP panels.
 
+use crate::autocomplete::{
+    order_suggestions, render_suggestion_list, replace_trailing_token, sql_suggestions,
+    where_suggestions,
+};
 use crate::data_grid::{DataGridView, GridEvent};
 use crate::icons::resolve_icon;
-use crate::state::{InspectorPayload, WorkbenchStore, control_radius, control_size};
+use crate::state::{InspectorPayload, WorkbenchStore, control_radius, control_size, parse_hex_color};
+use crate::workspace_store::SqlScript;
 use andclient_core::{
     EngineKind, KeymapPreset, PackageManifest, QueryResult, ThemePalette, build_table_query,
+    data_dir,
 };
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::dock::{Panel as BasePanel, PanelEvent};
@@ -21,9 +27,16 @@ pub enum WorkbenchActionEvent {
     OpenTable { conn_id: String, schema: String, table: String },
     OpenSqlConsole,
     OpenNewConnection { initial_driver_id: Option<String> },
-    OpenApiClient,
+    OpenApiRequest(String),
+    ApiWorkspaceChanged,
     OpenMcpTab,
     OpenTerminal,
+    NewTerminal { shell: Option<String> },
+    FocusTerminal(String),
+    CloseTerminal(String),
+    RunTerminalSnippet(String),
+    OpenSqlScript(String),
+    SqlScriptsChanged,
     OpenCustomizeLayout,
     OpenPackageDetail(PackageManifest),
     OpenExtensionWorkbench(PackageManifest),
@@ -297,6 +310,7 @@ pub struct TableBrowserPanel {
     dirty_count: usize,
     status: String,
     selection_label: String,
+    filter_sug_target: Option<&'static str>, // "where" | "order"
     _subs: Vec<Subscription>,
 }
 
@@ -352,19 +366,42 @@ impl TableBrowserPanel {
             dirty_count: 0,
             status: "Ready".to_string(),
             selection_label: "No cell".to_string(),
+            filter_sug_target: None,
             _subs: Vec::new(),
         };
 
         let sub_where = cx.subscribe_in(&where_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.page = 0;
-                this.reload(window, cx);
+            match ev {
+                InputEvent::PressEnter { .. } => {
+                    this.filter_sug_target = None;
+                    this.page = 0;
+                    this.reload(window, cx);
+                }
+                InputEvent::Change | InputEvent::Focus => {
+                    this.filter_sug_target = Some("where");
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    this.filter_sug_target = None;
+                    cx.notify();
+                }
             }
         });
         let sub_order = cx.subscribe_in(&order_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.page = 0;
-                this.reload(window, cx);
+            match ev {
+                InputEvent::PressEnter { .. } => {
+                    this.filter_sug_target = None;
+                    this.page = 0;
+                    this.reload(window, cx);
+                }
+                InputEvent::Change | InputEvent::Focus => {
+                    this.filter_sug_target = Some("order");
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    this.filter_sug_target = None;
+                    cx.notify();
+                }
             }
         });
         let sub_grid = cx.subscribe_in(&grid, window, |this, _, ev: &GridEvent, window, cx| {
@@ -549,66 +586,91 @@ impl Render for TableBrowserPanel {
         let ctrl_r = px(control_radius(radius_px));
         let body_bg = cx.theme().tab_active;
         let muted = cx.theme().muted_foreground;
+        let filter_sugs = match self.filter_sug_target {
+            Some("where") => where_suggestions(&self.where_input.read(cx).value(), &self.grid.read(cx).result, 8),
+            Some("order") => order_suggestions(&self.order_input.read(cx).value(), &self.grid.read(cx).result, 8),
+            _ => Vec::new(),
+        };
+        let sug_tgt = self.filter_sug_target;
+        let w_in_cb = self.where_input.clone();
+        let o_in_cb = self.order_input.clone();
 
         v_flex()
             .size_full()
             .bg(body_bg)
             .overflow_hidden()
             .child(
-                h_flex()
-                    .px_3()
-                    .py_2()
-                    .gap_2()
-                    .bg(body_bg)
-                    .items_center()
-                    .flex_wrap()
-                    .child(Icon::new(LucideIcon::Funnel).small().text_color(muted))
-                    .child(div().flex_1().min_w(px(230.)).px_2().rounded(ctrl_r).border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.where_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
-                    .child(div().w(px(195.)).min_w(px(150.)).px_2().rounded(ctrl_r).border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.order_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
+                v_flex().px_3().py_2().gap_1().bg(body_bg)
                     .child(
-                        Button::new("tbl-apply")
-                            .icon(LucideIcon::Play)
-                            .label("Apply")
-                            .tooltip("Run WHERE and ORDER BY filter (Enter)")
-                            .primary()
-                            .with_size(ctrl_sz)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.page = 0;
-                                this.reload(window, cx);
-                            })),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .flex_wrap()
+                            .child(Icon::new(LucideIcon::Funnel).small().text_color(muted))
+                            .child(div().flex_1().min_w(px(230.)).px_2().rounded(ctrl_r).border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.where_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
+                            .child(div().w(px(195.)).min_w(px(150.)).px_2().rounded(ctrl_r).border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.order_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
+                            .child(
+                                Button::new("tbl-apply")
+                                    .icon(LucideIcon::Play)
+                                    .label("Apply")
+                                    .tooltip("Run WHERE and ORDER BY filter (Enter)")
+                                    .primary()
+                                    .with_size(ctrl_sz)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.filter_sug_target = None;
+                                        this.page = 0;
+                                        this.reload(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("tbl-clear")
+                                    .icon(LucideIcon::Eraser)
+                                    .label("Clear")
+                                    .tooltip("Clear filter")
+                                    .ghost()
+                                    .with_size(ctrl_sz)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.filter_sug_target = None;
+                                        this.where_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                        this.order_input.update(cx, |i, cx| i.set_value("", window, cx));
+                                        this.page = 0;
+                                        this.reload(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("tbl-limit")
+                                    .label(format!("LIMIT {}", self.limit))
+                                    .tooltip("Cycle batch size for scroll-to-load")
+                                    .with_size(ctrl_sz)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.limit = match this.limit { 50 => 200, 200 => 500, 500 => 1000, _ => 50 };
+                                        this.reload(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("tbl-refresh")
+                                    .icon(LucideIcon::RefreshCw)
+                                    .tooltip("Reload table")
+                                    .ghost()
+                                    .with_size(ctrl_sz)
+                                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
+                            ),
                     )
-                    .child(
-                        Button::new("tbl-clear")
-                            .icon(LucideIcon::Eraser)
-                            .label("Clear")
-                            .tooltip("Clear filter")
-                            .ghost()
-                            .with_size(ctrl_sz)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.where_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                this.order_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                this.page = 0;
-                                this.reload(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tbl-limit")
-                            .label(format!("LIMIT {}", self.limit))
-                            .tooltip("Cycle batch size for scroll-to-load")
-                            .with_size(ctrl_sz)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.limit = match this.limit { 50 => 200, 200 => 500, 500 => 1000, _ => 50 };
-                                this.reload(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("tbl-refresh")
-                            .icon(LucideIcon::RefreshCw)
-                            .tooltip("Reload table")
-                            .ghost()
-                            .with_size(ctrl_sz)
-                            .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
-                    ),
+                    .when(!filter_sugs.is_empty(), |el| {
+                        el.child(render_suggestion_list("tbl-flt-sug", &filter_sugs, 0, ctrl_r, cx, move |ins, window, cx| {
+                            if sug_tgt == Some("order") {
+                                o_in_cb.update(cx, |i, cx| {
+                                    let next = replace_trailing_token(&i.value(), &ins);
+                                    i.set_value(next, window, cx);
+                                });
+                            } else {
+                                w_in_cb.update(cx, |i, cx| {
+                                    let next = replace_trailing_token(&i.value(), &ins);
+                                    i.set_value(next, window, cx);
+                                });
+                            }
+                        }))
+                    }),
             )
             .child(
                 h_flex()
@@ -692,6 +754,12 @@ impl Render for TableBrowserPanel {
 pub struct SqlConsolePanel {
     focus_handle: FocusHandle,
     store: Entity<WorkbenchStore>,
+    script_id: Option<String>,
+    script_name_in: Entity<InputState>,
+    script_tags: Vec<String>,
+    dirty: bool,
+    tag_picker_open: bool,
+    sug_open: bool,
     editor: Entity<EditorState>,
     grid: Entity<DataGridView>,
     json_editor: Entity<EditorState>,
@@ -702,7 +770,8 @@ pub struct SqlConsolePanel {
 
 impl SqlConsolePanel {
     pub fn new(store: Entity<WorkbenchStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let initial_sql = "-- Execute SQL with Cmd/Ctrl+Enter or click Run\nSELECT o.order_number, g.name AS organization, o.status, o.total_cents, o.currency, o.metadata_json\nFROM orders o\nJOIN organizations g ON g.id = o.org_id\nORDER BY o.total_cents DESC;";
+        let initial_sql = "-- Execute SQL with Cmd/Ctrl+Enter, Save script with Cmd/Ctrl+S\nSELECT o.order_number, g.name AS organization, o.status, o.total_cents, o.currency, o.metadata_json\nFROM orders o\nJOIN organizations g ON g.id = o.org_id\nORDER BY o.total_cents DESC;";
+        let script_name_in = cx.new(|cx| InputState::new(window, cx).default_value("Untitled Query").placeholder("Script name"));
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("sql".to_string())
@@ -727,19 +796,96 @@ impl SqlConsolePanel {
                 cx.emit(WorkbenchActionEvent::InspectUpdated);
             }
         });
+        let sub_ed = cx.subscribe_in(&editor, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.dirty = true;
+                this.sug_open = true;
+                cx.notify();
+            }
+        });
         Self {
             focus_handle: cx.focus_handle(),
             store,
+            script_id: None,
+            script_name_in,
+            script_tags: Vec::new(),
+            dirty: false,
+            tag_picker_open: false,
+            sug_open: false,
             editor,
             grid,
             json_editor,
             json_mode: false,
             status: "Ready".to_string(),
-            _subs: vec![sub_grid],
+            _subs: vec![sub_grid, sub_ed],
+        }
+    }
+
+    pub fn load_script(&mut self, script_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.store.read(cx).workspaces.sql.scripts.iter().find(|s| s.id == script_id).cloned();
+        if let Some(s) = found {
+            self.script_id = Some(s.id);
+            self.script_tags = s.tags;
+            self.script_name_in.update(cx, |i, cx| i.set_value(s.name, window, cx));
+            self.editor.update(cx, |ed, cx| ed.set_value(s.sql, window, cx));
+            self.dirty = false;
+            self.sug_open = false;
+            self.status = "Loaded script".into();
+            cx.notify();
+        }
+    }
+
+    pub fn save_script(&mut self, cx: &mut Context<Self>) {
+        let name = self.script_name_in.read(cx).value().trim().to_string();
+        let sql = self.editor.read(cx).value().to_string();
+        let id = self.script_id.clone().unwrap_or_else(|| format!("sql-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]));
+        let conn_id = self.store.read(cx).active_connection_id.clone();
+        let script = SqlScript {
+            id: id.clone(),
+            name: if name.is_empty() { "Untitled Query".into() } else { name },
+            folder: "Saved".into(),
+            conn_id,
+            sql,
+            tags: self.script_tags.clone(),
+            updated_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+        };
+        self.script_id = Some(id.clone());
+        self.dirty = false;
+        self.store.update(cx, |st, _| {
+            if let Some(ex) = st.workspaces.sql.scripts.iter_mut().find(|s| s.id == id) {
+                let prev_folder = ex.folder.clone();
+                *ex = script;
+                ex.folder = prev_folder;
+            } else {
+                st.workspaces.sql.scripts.insert(0, script);
+            }
+            st.workspaces.active_sql_script_id = Some(id);
+            st.workspaces.save_sql();
+        });
+        self.status = "Saved".into();
+        cx.emit(WorkbenchActionEvent::SqlScriptsChanged);
+        cx.emit(WorkbenchActionEvent::StatusMessage("Saved SQL script".into()));
+        cx.notify();
+    }
+
+    fn export_sql(&mut self, cx: &mut Context<Self>) {
+        let raw_name = self.script_name_in.read(cx).value().to_string();
+        let safe: String = raw_name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+        let dir = data_dir().join("exports");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join(format!("{}.sql", if safe.trim_matches('_').is_empty() { "query" } else { safe.trim_matches('_') }));
+        let sql = self.editor.read(cx).value().to_string();
+        match std::fs::write(&path, sql) {
+            Ok(()) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(path.display().to_string()));
+                cx.emit(WorkbenchActionEvent::StatusMessage(format!("Exported {}", path.display())));
+            }
+            Err(e) => cx.emit(WorkbenchActionEvent::StatusMessage(format!("Export failed: {e}"))),
         }
     }
 
     pub fn run_sql(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sug_open = false;
         let Some(profile) = self.store.read(cx).active_connection().cloned() else {
             self.status = "No active connection".to_string();
             return;
@@ -783,24 +929,36 @@ impl BasePanel for SqlConsolePanel {
 impl Panel for SqlConsolePanel {
     fn tab_name(&self, _: &App) -> Option<SharedString> { Some("SQL Console".into()) }
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        tab_title_with_icon(LucideIcon::CodeXml, "SQL Console")
+        tab_title_with_icon(LucideIcon::CodeXml, if self.dirty { "SQL Console •" } else { "SQL Console" })
     }
     fn inner_padding(&self, _: &App) -> bool { false }
 }
 
 impl Render for SqlConsolePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_name, density) = {
+        let (active_name, density, radius_px, schema, all_tags) = {
             let st = self.store.read(cx);
+            let sch = st.active_connection_id.as_ref().and_then(|cid| st.schema_cache.get(cid).cloned());
             (
                 st.active_connection().map(|c| c.name.clone()).unwrap_or_else(|| "None".into()),
                 st.prefs.density,
+                st.prefs.radius_px,
+                sch,
+                st.workspaces.tags.tags.clone(),
             )
         };
         let has_result = !self.grid.read(cx).result.columns.is_empty();
         let ctrl_sz = control_size(density);
+        let ctrl_r = px(control_radius(radius_px));
         let body_bg = cx.theme().tab_active;
         let muted = cx.theme().muted_foreground;
+        let sql_text = self.editor.read(cx).value().to_string();
+        let sugs = if self.sug_open {
+            sql_suggestions(&sql_text, schema.as_ref(), 8)
+        } else {
+            Vec::new()
+        };
+        let ed_cb = self.editor.clone();
 
         v_flex()
             .id("sql-console-root")
@@ -812,6 +970,12 @@ impl Render for SqlConsolePanel {
                 if (m.platform || m.control) && ev.keystroke.key == "enter" {
                     this.run_sql(window, cx);
                     cx.stop_propagation();
+                } else if (m.platform || m.control) && ev.keystroke.key == "s" {
+                    this.save_script(cx);
+                    cx.stop_propagation();
+                } else if ev.keystroke.key == "escape" && this.sug_open {
+                    this.sug_open = false;
+                    cx.notify();
                 }
             }))
             .child(
@@ -822,11 +986,18 @@ impl Render for SqlConsolePanel {
                     .bg(body_bg)
                     .items_center()
                     .justify_between()
+                    .flex_wrap()
                     .child(
                         h_flex()
                             .gap_1p5()
                             .items_center()
+                            .flex_wrap()
                             .child(Button::new("sql-run").icon(LucideIcon::Play).label("Run").tooltip("Execute SQL (Cmd/Ctrl+Enter)").primary().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| this.run_sql(window, cx))))
+                            .child(div().w(px(170.)).px_2().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input.opacity(0.6)).child(Input::new(&self.script_name_in).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
+                            .child(Button::new("sql-save").icon(LucideIcon::Save).label(if self.dirty { "Save •" } else { "Save" }).tooltip("Save SQL script (Cmd/Ctrl+S)").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| this.save_script(cx))))
+                            .child(Button::new("sql-tag-btn").icon(LucideIcon::Tag).tooltip("Tag script").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| { this.tag_picker_open = !this.tag_picker_open; cx.notify(); })))
+                            .child(Button::new("sql-export").icon(LucideIcon::Download).label(".sql").tooltip("Export SQL script file").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| this.export_sql(cx))))
+                            .child(Button::new("sql-sug-btn").icon(LucideIcon::Sparkles).tooltip("Toggle SQL suggestions").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| { this.sug_open = !this.sug_open; cx.notify(); })))
                             .child(Button::new("sql-mode-tbl").label("Table").with_size(ctrl_sz).when(!self.json_mode, |b| b.primary()).when(self.json_mode, |b| b.ghost()).on_click(cx.listener(|this, _, _, cx| { this.json_mode = false; cx.notify(); })))
                             .child(Button::new("sql-mode-json").label("JSON").with_size(ctrl_sz).when(self.json_mode, |b| b.primary()).when(!self.json_mode, |b| b.ghost()).on_click(cx.listener(|this, _, _, cx| { this.json_mode = true; cx.notify(); })))
                             .child(Button::new("sql-copy-csv").icon(LucideIcon::Copy).label("TSV").tooltip("Copy selected cells as TSV").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
@@ -837,12 +1008,46 @@ impl Render for SqlConsolePanel {
                     )
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap_2()
                             .items_center()
+                            .children(self.script_tags.iter().filter_map(|tid| all_tags.iter().find(|t| &t.id == tid)).map(|t| {
+                                let c = parse_hex_color(&t.color).unwrap_or(muted);
+                                div().px_1p5().py_0p5().rounded(ctrl_r).bg(c.opacity(0.18)).border_1().border_color(c.opacity(0.5)).text_xs().text_color(c).child(t.name.clone())
+                            }))
                             .child(div().text_xs().text_color(muted).child(format!("Target: {active_name}")))
                             .child(div().text_xs().text_color(muted).child(self.status.clone())),
                     ),
             )
+            .when(self.tag_picker_open, |el| {
+                el.child(h_flex().px_3().pb_1p5().gap_1p5().flex_wrap().children(all_tags.into_iter().map(|t| {
+                    let tid = t.id.clone();
+                    let active = self.script_tags.contains(&tid);
+                    let c = parse_hex_color(&t.color).unwrap_or(muted);
+                    div().id(SharedString::from(format!("sql-tp-{tid}"))).px_2().py_0p5().rounded(ctrl_r).cursor_pointer()
+                        .bg(c.opacity(if active { 0.32 } else { 0.12 })).border_1().border_color(c.opacity(if active { 0.9 } else { 0.35 }))
+                        .text_xs().text_color(c)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(pos) = this.script_tags.iter().position(|x| x == &tid) { this.script_tags.remove(pos); }
+                            else { this.script_tags.push(tid.clone()); }
+                            if let Some(sid) = this.script_id.clone() {
+                                this.store.update(cx, |st, _| st.workspaces.toggle_script_tag(&sid, &tid));
+                                cx.emit(WorkbenchActionEvent::SqlScriptsChanged);
+                            }
+                            cx.notify();
+                        }))
+                        .child(format!("{} {}", if active { "✓" } else { "+" }, t.name))
+                })))
+            })
+            .when(!sugs.is_empty(), |el| {
+                el.child(
+                    div().px_3().pb_1().child(render_suggestion_list("sql-sug", &sugs, 0, ctrl_r, cx, move |ins, window, cx| {
+                        ed_cb.update(cx, |ed, cx| {
+                            let next = replace_trailing_token(&ed.value(), &ins);
+                            ed.set_value(next, window, cx);
+                        });
+                    })),
+                )
+            })
             .child(
                 div().flex_1().min_h_0().size_full().child(
                     v_resizable("sql-split")
@@ -866,7 +1071,7 @@ impl Render for SqlConsolePanel {
                                     .p_6()
                                     .child(Icon::new(LucideIcon::Play).small().text_color(muted))
                                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(cx.theme().foreground).child("No query results yet"))
-                                    .child(div().text_xs().text_color(muted).child("Press Cmd/Ctrl+Enter or click Run to execute SQL."))
+                                    .child(div().text_xs().text_color(muted).child("Press Cmd/Ctrl+Enter to run, Cmd/Ctrl+S to save script."))
                                     .into_any_element()
                             } else if self.json_mode {
                                 Editor::new(&self.json_editor).size_full().readonly(true).bordered(false).into_any_element()
@@ -952,7 +1157,7 @@ impl Render for InspectorPanel {
             .when(!is_empty, |el| {
                 el.child(
                     h_flex()
-                        .h(px(34.))
+                        .h(px(28.))
                         .px_3()
                         .bg(cx.theme().tab_active)
                         .items_center()

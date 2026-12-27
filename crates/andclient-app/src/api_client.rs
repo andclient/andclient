@@ -1,10 +1,19 @@
-//! Full API Client Studio: Collections, Environments with `{{variable}}` interpolation,
-//! Query Params, Headers, Auth (None/Bearer/Basic/API Key), Body, Pre-request & Test Scripts,
-//! Request History, cURL export, and Pretty/Raw/Headers/Tests/Console response viewer.
+//! API Client extension:
+//! - Extension-owned left sidepanel (`ApiSidebarView`) managing Collections, Folders, Requests,
+//!   Environments, Global Variables (with secret masking), Request History, and Tags.
+//! - Full-width main tab (`ApiClientPanel`) with `{{var}}` & history URL autosuggestions,
+//!   HTTP header name/value autosuggestions, request tag assignment, Params, Headers, Auth,
+//!   Body, Pre-request & Test script runners, cURL export, and Pretty/Raw/Headers/Tests/Console.
 
+use crate::autocomplete::{
+    Suggestion, api_url_suggestions, http_header_name_suggestions, http_header_value_suggestions,
+    render_suggestion_list,
+};
 use crate::panels::{WorkbenchActionEvent, tab_title_with_icon};
-use crate::state::{WorkbenchStore, control_radius, control_size};
-use andclient_core::{config_dir, load_json, save_json};
+use crate::state::{WorkbenchStore, control_radius, control_size, parse_hex_color};
+use crate::workspace_store::{
+    ApiAuth, ApiCollection, ApiEnv, HistoryEntry, KvRow, SavedRequest, TAG_COLOR_PRESETS,
+};
 use andclient_drivers::http_request;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::dock::{Panel as BasePanel, PanelEvent};
@@ -15,147 +24,8 @@ use gpui_kit::component::resizable::{resizable_panel, v_resizable};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct KvRow {
-    pub key: String,
-    pub value: String,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-}
-
-fn default_true() -> bool { true }
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct ApiAuth {
-    pub mode: String, // "none" | "bearer" | "basic" | "apikey"
-    pub token: String,
-    pub username: String,
-    pub password: String,
-    pub header_name: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct SavedRequest {
-    pub id: String,
-    pub name: String,
-    pub method: String,
-    pub url: String,
-    #[serde(default)]
-    pub params: Vec<KvRow>,
-    #[serde(default)]
-    pub headers: Vec<KvRow>,
-    #[serde(default)]
-    pub auth: ApiAuth,
-    #[serde(default)]
-    pub body: String,
-    #[serde(default)]
-    pub pre_script: String,
-    #[serde(default)]
-    pub test_script: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ApiCollection {
-    pub id: String,
-    pub name: String,
-    pub requests: Vec<SavedRequest>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ApiEnv {
-    pub id: String,
-    pub name: String,
-    pub vars: Vec<KvRow>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct HistoryEntry {
-    pub method: String,
-    pub url: String,
-    pub status: u16,
-    pub elapsed_ms: u64,
-    pub at: String,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ApiWorkspace {
-    pub collections: Vec<ApiCollection>,
-    pub environments: Vec<ApiEnv>,
-    pub active_env_id: Option<String>,
-    #[serde(default)]
-    pub history: Vec<HistoryEntry>,
-}
-
-impl Default for ApiWorkspace {
-    fn default() -> Self {
-        Self {
-            collections: vec![ApiCollection {
-                id: "col-platform".into(),
-                name: "andclient Platform".into(),
-                requests: vec![
-                    SavedRequest {
-                        id: "req-health".into(),
-                        name: "Health Check".into(),
-                        method: "GET".into(),
-                        url: "{{baseUrl}}/api/v1/health".into(),
-                        params: Vec::new(),
-                        headers: vec![KvRow { key: "Accept".into(), value: "application/json".into(), enabled: true }],
-                        auth: ApiAuth { mode: "none".into(), ..Default::default() },
-                        body: String::new(),
-                        pre_script: "log(\"Checking platform health...\")".into(),
-                        test_script: "expect status == 200\nexpect time < 5000".into(),
-                    },
-                    SavedRequest {
-                        id: "req-stats".into(),
-                        name: "Platform Stats".into(),
-                        method: "GET".into(),
-                        url: "{{baseUrl}}/api/v1/stats".into(),
-                        params: Vec::new(),
-                        headers: vec![KvRow { key: "Accept".into(), value: "application/json".into(), enabled: true }],
-                        auth: ApiAuth { mode: "none".into(), ..Default::default() },
-                        body: String::new(),
-                        pre_script: String::new(),
-                        test_script: "expect status == 200\nexpect body contains \"packages\"".into(),
-                    },
-                    SavedRequest {
-                        id: "req-registry".into(),
-                        name: "Marketplace Registry".into(),
-                        method: "GET".into(),
-                        url: "{{baseUrl}}/api/v1/marketplace/registry.json".into(),
-                        params: Vec::new(),
-                        headers: Vec::new(),
-                        auth: ApiAuth { mode: "none".into(), ..Default::default() },
-                        body: String::new(),
-                        pre_script: String::new(),
-                        test_script: "expect status == 200\nexpect body contains \"driver-sqlite\"".into(),
-                    },
-                ],
-            }],
-            environments: vec![
-                ApiEnv {
-                    id: "env-prod".into(),
-                    name: "Production".into(),
-                    vars: vec![KvRow { key: "baseUrl".into(), value: "https://aaclient.cc.cd".into(), enabled: true }],
-                },
-                ApiEnv {
-                    id: "env-local".into(),
-                    name: "Local".into(),
-                    vars: vec![KvRow { key: "baseUrl".into(), value: "http://127.0.0.1:8787".into(), enabled: true }],
-                },
-            ],
-            active_env_id: Some("env-prod".into()),
-            history: Vec::new(),
-        }
-    }
-}
-
-fn api_workspace_path() -> std::path::PathBuf {
-    config_dir().join("api_workspace.json")
-}
 
 fn interpolate(raw: &str, vars: &BTreeMap<String, String>) -> String {
     let mut out = raw.to_string();
@@ -197,6 +67,16 @@ fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+fn method_color(m: &str, cx: &App) -> Hsla {
+    match m {
+        "GET" => cx.theme().success,
+        "POST" => cx.theme().warning,
+        "PUT" | "PATCH" => Hsla::from(rgba(0x60a5faff)),
+        "DELETE" => cx.theme().danger,
+        _ => cx.theme().muted_foreground,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct TestResult {
     assertion: String,
@@ -204,14 +84,553 @@ struct TestResult {
     detail: String,
 }
 
+// ============================================================================
+// 1. Extension-Owned Left Sidepanel (Collections, Envs/Vars, History, Tags)
+// ============================================================================
+
+pub struct ApiSidebarView {
+    store: Entity<WorkbenchStore>,
+    tab: &'static str, // "collections" | "envs" | "history" | "tags"
+    search_in: Entity<InputState>,
+    new_col_in: Entity<InputState>,
+    new_env_in: Entity<InputState>,
+    var_key_in: Entity<InputState>,
+    var_val_in: Entity<InputState>,
+    tag_name_in: Entity<InputState>,
+    search_query: String,
+    tag_filter: Option<String>,
+    adding_col: bool,
+    adding_env: bool,
+    editing_globals: bool,
+    new_var_secret: bool,
+    tag_color_ix: usize,
+    _subs: Vec<Subscription>,
+}
+
+impl ApiSidebarView {
+    pub fn new(store: Entity<WorkbenchStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search_in = cx.new(|cx| InputState::new(window, cx).placeholder("Filter requests, folders, URLs..."));
+        let new_col_in = cx.new(|cx| InputState::new(window, cx).placeholder("Collection name"));
+        let new_env_in = cx.new(|cx| InputState::new(window, cx).placeholder("Environment name (e.g. Staging)"));
+        let var_key_in = cx.new(|cx| InputState::new(window, cx).placeholder("varName"));
+        let var_val_in = cx.new(|cx| InputState::new(window, cx).placeholder("value"));
+        let tag_name_in = cx.new(|cx| InputState::new(window, cx).placeholder("New tag name"));
+        let sub = cx.subscribe_in(&search_in, window, |this, s, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change) {
+                this.search_query = s.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
+        Self {
+            store,
+            tab: "collections",
+            search_in,
+            new_col_in,
+            new_env_in,
+            var_key_in,
+            var_val_in,
+            tag_name_in,
+            search_query: String::new(),
+            tag_filter: None,
+            adding_col: false,
+            adding_env: false,
+            editing_globals: false,
+            new_var_secret: false,
+            tag_color_ix: 0,
+            _subs: vec![sub],
+        }
+    }
+
+    fn render_collections(&mut self, ctrl_r: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let q = self.search_query.trim().to_ascii_lowercase();
+        let (cols, active_req_id, tags) = {
+            let st = self.store.read(cx);
+            (
+                st.workspaces.api.collections.clone(),
+                st.workspaces.active_api_request_id.clone(),
+                st.workspaces.tags.tags.clone(),
+            )
+        };
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let _border = cx.theme().border;
+        let sel_bg = cx.theme().list_active;
+        let ring = cx.theme().ring;
+        let mono = cx.theme().mono_font_family.clone();
+        let tag_filter = self.tag_filter.clone();
+
+        v_flex().flex_1().min_h_0().gap_1p5()
+            .child(
+                h_flex().px_2().gap_1().items_center()
+                    .child(div().flex_1().min_w_0().px_1p5().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.search_in).appearance(false).focus_bordered(false).xsmall()))
+                    .child(Button::new("asb-add-col").icon(LucideIcon::FolderPlus).tooltip("New Collection").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| {
+                        this.adding_col = !this.adding_col;
+                        cx.notify();
+                    })))
+                    .child(Button::new("asb-add-req").icon(LucideIcon::Plus).tooltip("New Request").primary().xsmall().on_click(cx.listener(|this, _, _, cx| {
+                        let new_id = format!("req-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                        let req = SavedRequest {
+                            id: new_id.clone(),
+                            name: "New Request".into(),
+                            folder: "General".into(),
+                            method: "GET".into(),
+                            url: "{{baseUrl}}/api/v1/health".into(),
+                            params: Vec::new(),
+                            headers: vec![KvRow { key: "Accept".into(), value: "application/json".into(), enabled: true, secret: false }],
+                            auth: ApiAuth { mode: "none".into(), ..Default::default() },
+                            body: String::new(),
+                            pre_script: String::new(),
+                            test_script: String::new(),
+                            tags: this.tag_filter.clone().into_iter().collect(),
+                        };
+                        this.store.update(cx, |st, _| {
+                            if st.workspaces.api.collections.is_empty() {
+                                st.workspaces.api.collections.push(ApiCollection {
+                                    id: format!("col-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]),
+                                    name: "My Collection".into(),
+                                    tags: Vec::new(),
+                                    expanded: true,
+                                    requests: Vec::new(),
+                                });
+                            }
+                            st.workspaces.api.collections[0].expanded = true;
+                            st.workspaces.api.collections[0].requests.push(req);
+                            st.workspaces.active_api_request_id = Some(new_id.clone());
+                            st.workspaces.save_api();
+                        });
+                        cx.emit(WorkbenchActionEvent::OpenApiRequest(new_id));
+                        cx.notify();
+                    }))),
+            )
+            // Tag filter pills
+            .child(
+                h_flex().px_2().gap_1().flex_wrap()
+                    .child(Button::new("asb-tf-all").label("All").xsmall().when(tag_filter.is_none(), |b| b.primary()).when(tag_filter.is_some(), |b| b.ghost()).on_click(cx.listener(|this, _, _, cx| { this.tag_filter = None; cx.notify(); })))
+                    .children(tags.iter().take(6).map(|t| {
+                        let tid = t.id.clone();
+                        let active = tag_filter.as_deref() == Some(tid.as_str());
+                        let tcol = parse_hex_color(&t.color).unwrap_or(muted);
+                        div().id(SharedString::from(format!("asb-tf-{tid}"))).px_1p5().py_0p5().rounded(ctrl_r).cursor_pointer()
+                            .bg(tcol.opacity(if active { 0.34 } else { 0.14 })).border_1().border_color(tcol.opacity(if active { 0.9 } else { 0.35 }))
+                            .text_xs().text_color(tcol)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.tag_filter = if active { None } else { Some(tid.clone()) };
+                                cx.notify();
+                            }))
+                            .child(t.name.clone())
+                    })),
+            )
+            .when(self.adding_col, |el| {
+                el.child(
+                    h_flex().px_2().gap_1()
+                        .child(div().flex_1().px_1p5().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.new_col_in).appearance(false).focus_bordered(false).xsmall()))
+                        .child(Button::new("asb-col-save").label("Add").primary().xsmall().on_click(cx.listener(|this, _, window, cx| {
+                            let name = this.new_col_in.read(cx).value().trim().to_string();
+                            if !name.is_empty() {
+                                this.store.update(cx, |st, _| {
+                                    st.workspaces.api.collections.push(ApiCollection {
+                                        id: format!("col-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]),
+                                        name,
+                                        tags: Vec::new(),
+                                        expanded: true,
+                                        requests: Vec::new(),
+                                    });
+                                    st.workspaces.save_api();
+                                });
+                                this.new_col_in.update(cx, |i, cx| i.set_value("", window, cx));
+                                this.adding_col = false;
+                                cx.notify();
+                            }
+                        }))),
+                )
+            })
+            .child(
+                v_flex().id("asb-col-scroll").flex_1().overflow_y_scroll().px_2().pb_2().gap_1p5()
+                    .children(cols.into_iter().map(|col| {
+                        let cid = col.id.clone();
+                        let cid_tog = cid.clone();
+                        let cid_dup = cid.clone();
+                        let cid_del = cid.clone();
+                        let cid_add = cid.clone();
+                        let reqs: Vec<SavedRequest> = col.requests.into_iter().filter(|r| {
+                            let q_ok = q.is_empty()
+                                || r.name.to_ascii_lowercase().contains(&q)
+                                || r.url.to_ascii_lowercase().contains(&q)
+                                || r.folder.to_ascii_lowercase().contains(&q)
+                                || r.method.to_ascii_lowercase().contains(&q);
+                            let t_ok = tag_filter.as_ref().is_none_or(|tid| r.tags.contains(tid) || col.tags.contains(tid));
+                            q_ok && t_ok
+                        }).collect();
+                        let expanded = col.expanded || !q.is_empty();
+
+                        // Group requests by folder
+                        let mut by_folder: BTreeMap<String, Vec<SavedRequest>> = BTreeMap::new();
+                        for r in reqs {
+                            by_folder.entry(r.folder.clone()).or_default().push(r);
+                        }
+
+                        v_flex().gap_0p5()
+                            .child(
+                                h_flex().id(SharedString::from(format!("asb-ch-{cid}"))).px_1p5().py_1().gap_1().rounded(ctrl_r).items_center().justify_between().cursor_pointer()
+                                    .hover(|s| s.bg(sel_bg.opacity(0.55)))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.store.update(cx, |st, _| {
+                                            if let Some(c) = st.workspaces.api.collections.iter_mut().find(|c| c.id == cid_tog) {
+                                                c.expanded = !c.expanded;
+                                                st.workspaces.save_api();
+                                            }
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(h_flex().gap_1().items_center().min_w_0()
+                                        .child(Icon::new(if expanded { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }).xsmall().text_color(muted))
+                                        .child(Icon::new(LucideIcon::Folder).xsmall().text_color(Hsla::from(rgba(0xfbbf24ff))))
+                                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg).truncate().child(col.name.clone())))
+                                    .child(
+                                        h_flex().gap_0p5().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                            .child(Button::new(SharedString::from(format!("asb-cadd-{cid_add}"))).icon(LucideIcon::Plus).tooltip("Add request").ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                                                let rid = format!("req-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                                                this.store.update(cx, |st, _| {
+                                                    if let Some(c) = st.workspaces.api.collections.iter_mut().find(|c| c.id == cid_add) {
+                                                        c.expanded = true;
+                                                        c.requests.push(SavedRequest {
+                                                            id: rid.clone(), name: "New Request".into(), folder: "General".into(),
+                                                            method: "GET".into(), url: "{{baseUrl}}/api/v1/health".into(),
+                                                            params: Vec::new(), headers: Vec::new(), auth: ApiAuth { mode: "none".into(), ..Default::default() },
+                                                            body: String::new(), pre_script: String::new(), test_script: String::new(), tags: Vec::new(),
+                                                        });
+                                                        st.workspaces.save_api();
+                                                    }
+                                                });
+                                                cx.emit(WorkbenchActionEvent::OpenApiRequest(rid));
+                                                cx.notify();
+                                            })))
+                                            .child(Button::new(SharedString::from(format!("asb-cdup-{cid_dup}"))).icon(LucideIcon::Copy).tooltip("Duplicate collection").ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                                                this.store.update(cx, |st, _| {
+                                                    if let Some(c) = st.workspaces.api.collections.iter().find(|c| c.id == cid_dup).cloned() {
+                                                        let mut dup = c;
+                                                        dup.id = format!("col-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+                                                        dup.name = format!("{} (Copy)", dup.name);
+                                                        for r in &mut dup.requests { r.id = format!("req-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]); }
+                                                        st.workspaces.api.collections.push(dup);
+                                                        st.workspaces.save_api();
+                                                    }
+                                                });
+                                                cx.notify();
+                                            })))
+                                            .child(Button::new(SharedString::from(format!("asb-cdel-{cid_del}"))).icon(LucideIcon::Trash).tooltip("Delete collection").ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                                                this.store.update(cx, |st, _| {
+                                                    st.workspaces.api.collections.retain(|c| c.id != cid_del);
+                                                    st.workspaces.save_api();
+                                                });
+                                                cx.emit(WorkbenchActionEvent::ApiWorkspaceChanged);
+                                                cx.notify();
+                                            }))),
+                                    ),
+                            )
+                            .when(expanded, |el| {
+                                el.children(by_folder.into_iter().map(|(folder, list)| {
+                                    v_flex().pl_3().gap_0p5()
+                                        .when(!folder.is_empty(), |fel| {
+                                            fel.child(h_flex().px_1p5().py_0p5().gap_1().items_center()
+                                                .child(Icon::new(LucideIcon::FolderOpen).xsmall().text_color(muted))
+                                                .child(div().text_xs().text_color(muted).child(folder)))
+                                        })
+                                        .children(list.into_iter().map(|r| {
+                                            let is_act = active_req_id.as_deref() == Some(r.id.as_str());
+                                            let rid = r.id.clone();
+                                            let rid_del = r.id.clone();
+                                            let mc = method_color(&r.method, cx);
+                                            let r_tag_dots: Vec<Hsla> = r.tags.iter().filter_map(|tid| tags.iter().find(|t| &t.id == tid).and_then(|t| parse_hex_color(&t.color))).collect();
+                                            h_flex().id(SharedString::from(format!("asb-r-{}", r.id))).px_2().py_1().gap_1p5().rounded(ctrl_r).cursor_pointer().items_center()
+                                                .border_1().border_color(if is_act { ring } else { Hsla::from(rgba(0x00000000)) })
+                                                .when(is_act, |e| e.bg(sel_bg))
+                                                .hover(|s| s.bg(sel_bg.opacity(0.6)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.store.update(cx, |st, _| st.workspaces.active_api_request_id = Some(rid.clone()));
+                                                    cx.emit(WorkbenchActionEvent::OpenApiRequest(rid.clone()));
+                                                    cx.notify();
+                                                }))
+                                                .child(div().w(px(34.)).text_xs().font_weight(FontWeight::BOLD).font_family(mono.clone()).text_color(mc).child(r.method))
+                                                .child(div().flex_1().min_w_0().text_xs().text_color(fg).truncate().child(r.name))
+                                                .children(r_tag_dots.into_iter().take(2).map(|c| div().size(px(6.)).rounded_full().bg(c)))
+                                                .child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
+                                                    Button::new(SharedString::from(format!("asb-rd-{}", r.id))).icon(LucideIcon::X).ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.store.update(cx, |st, _| {
+                                                            for c in &mut st.workspaces.api.collections { c.requests.retain(|x| x.id != rid_del); }
+                                                            st.workspaces.save_api();
+                                                        });
+                                                        cx.emit(WorkbenchActionEvent::ApiWorkspaceChanged);
+                                                        cx.notify();
+                                                    })),
+                                                ))
+                                        }))
+                                }))
+                            })
+                            .into_any_element()
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_envs(&mut self, ctrl_r: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let (envs, active_id, globals) = {
+            let st = self.store.read(cx);
+            (st.workspaces.api.environments.clone(), st.workspaces.api.active_env_id.clone(), st.workspaces.api.global_vars.clone())
+        };
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let mono = cx.theme().mono_font_family.clone();
+
+        let cur_vars = if self.editing_globals {
+            globals
+        } else {
+            active_id.as_ref().and_then(|id| envs.iter().find(|e| &e.id == id)).map(|e| e.vars.clone()).unwrap_or_default()
+        };
+
+        v_flex().id("asb-envs-scroll").flex_1().overflow_y_scroll().p_2().gap_2()
+            .child(h_flex().justify_between().items_center()
+                .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("ENVIRONMENTS"))
+                .child(Button::new("asb-add-env").icon(LucideIcon::Plus).tooltip("New Environment").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| {
+                    this.adding_env = !this.adding_env;
+                    cx.notify();
+                }))))
+            .when(self.adding_env, |el| {
+                el.child(h_flex().gap_1()
+                    .child(div().flex_1().px_1p5().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.new_env_in).appearance(false).focus_bordered(false).xsmall()))
+                    .child(Button::new("asb-env-save").label("Add").primary().xsmall().on_click(cx.listener(|this, _, window, cx| {
+                        let name = this.new_env_in.read(cx).value().trim().to_string();
+                        if !name.is_empty() {
+                            let id = format!("env-{}", &uuid::Uuid::new_v4().simple().to_string()[..6]);
+                            this.store.update(cx, |st, _| {
+                                st.workspaces.api.environments.push(ApiEnv { id: id.clone(), name, vars: Vec::new() });
+                                st.workspaces.api.active_env_id = Some(id);
+                                st.workspaces.save_api();
+                            });
+                            this.new_env_in.update(cx, |i, cx| i.set_value("", window, cx));
+                            this.adding_env = false;
+                            cx.emit(WorkbenchActionEvent::ApiWorkspaceChanged);
+                            cx.notify();
+                        }
+                    }))))
+            })
+            .child(h_flex().gap_1().flex_wrap()
+                .child(Button::new("asb-env-glob").label("Globals").xsmall().when(self.editing_globals, |b| b.primary()).when(!self.editing_globals, |b| b.ghost()).on_click(cx.listener(|this, _, _, cx| { this.editing_globals = true; cx.notify(); })))
+                .children(envs.into_iter().map(|env| {
+                    let eid = env.id.clone();
+                    let act = !self.editing_globals && active_id.as_deref() == Some(eid.as_str());
+                    Button::new(SharedString::from(format!("asb-env-{eid}"))).label(env.name).xsmall().when(act, |b| b.primary()).when(!act, |b| b.ghost())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.editing_globals = false;
+                            this.store.update(cx, |st, _| { st.workspaces.api.active_env_id = Some(eid.clone()); st.workspaces.save_api(); });
+                            cx.emit(WorkbenchActionEvent::ApiWorkspaceChanged);
+                            cx.notify();
+                        }))
+                })))
+            .child(div().text_xs().text_color(muted).child(if self.editing_globals { "Global variables (all environments):" } else { "Active environment variables ({{name}}):" }))
+            .children(cur_vars.into_iter().enumerate().map(|(ix, kv)| {
+                let k_rm = kv.key.clone();
+                let is_gl = self.editing_globals;
+                let shown_val = if kv.secret { "••••••••".to_string() } else { kv.value.clone() };
+                h_flex().px_2().py_1().gap_1p5().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(border.opacity(0.45)).items_center().justify_between()
+                    .child(div().flex_1().min_w_0().text_xs().font_family(mono.clone()).text_color(if kv.enabled { fg } else { muted }).truncate().child(format!("{} = {}", kv.key, shown_val)))
+                    .child(h_flex().gap_0p5()
+                        .child(Button::new(SharedString::from(format!("asb-vs-{ix}"))).icon(if kv.secret { LucideIcon::EyeOff } else { LucideIcon::Eye }).tooltip("Toggle secret masking").ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                            this.store.update(cx, |st, _| {
+                                let list = if is_gl { Some(&mut st.workspaces.api.global_vars) } else {
+                                    let eid = st.workspaces.api.active_env_id.clone();
+                                    st.workspaces.api.environments.iter_mut().find(|e| Some(&e.id) == eid.as_ref()).map(|e| &mut e.vars)
+                                };
+                                if let Some(vars) = list { if let Some(r) = vars.get_mut(ix) { r.secret = !r.secret; } }
+                                st.workspaces.save_api();
+                            });
+                            cx.notify();
+                        })))
+                        .child(Button::new(SharedString::from(format!("asb-vx-{ix}"))).icon(LucideIcon::X).ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                            this.store.update(cx, |st, _| {
+                                if is_gl {
+                                    st.workspaces.api.global_vars.retain(|v| v.key != k_rm);
+                                } else if let Some(eid) = st.workspaces.api.active_env_id.clone() {
+                                    if let Some(e) = st.workspaces.api.environments.iter_mut().find(|e| e.id == eid) { e.vars.retain(|v| v.key != k_rm); }
+                                }
+                                st.workspaces.save_api();
+                            });
+                            cx.emit(WorkbenchActionEvent::ApiWorkspaceChanged);
+                            cx.notify();
+                        }))))
+            }))
+            .child(v_flex().gap_1().pt_1()
+                .child(h_flex().gap_1()
+                    .child(div().flex_1().min_w_0().px_1p5().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.var_key_in).appearance(false).focus_bordered(false).xsmall()))
+                    .child(div().flex_1().min_w_0().px_1p5().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.var_val_in).appearance(false).focus_bordered(false).xsmall())))
+                .child(h_flex().gap_1p5().justify_between().items_center()
+                    .child(Button::new("asb-vsec").icon(if self.new_var_secret { LucideIcon::Lock } else { LucideIcon::Eye }).label(if self.new_var_secret { "Secret" } else { "Plain" }).ghost().xsmall().on_click(cx.listener(|this, _, _, cx| { this.new_var_secret = !this.new_var_secret; cx.notify(); })))
+                    .child(Button::new("asb-vadd").icon(LucideIcon::Plus).label("Set Variable").primary().xsmall().on_click(cx.listener(|this, _, window, cx| {
+                        let k = this.var_key_in.read(cx).value().trim().to_string();
+                        let v = this.var_val_in.read(cx).value().to_string();
+                        let secret = this.new_var_secret;
+                        let is_gl = this.editing_globals;
+                        if !k.is_empty() {
+                            this.store.update(cx, |st, _| {
+                                let list = if is_gl { Some(&mut st.workspaces.api.global_vars) } else {
+                                    let eid = st.workspaces.api.active_env_id.clone();
+                                    st.workspaces.api.environments.iter_mut().find(|e| Some(&e.id) == eid.as_ref()).map(|e| &mut e.vars)
+                                };
+                                if let Some(vars) = list {
+                                    if let Some(ex) = vars.iter_mut().find(|x| x.key == k) { ex.value = v; ex.secret = secret; ex.enabled = true; }
+                                    else { vars.push(KvRow { key: k, value: v, enabled: true, secret }); }
+                                }
+                                st.workspaces.save_api();
+                            });
+                            this.var_key_in.update(cx, |i, cx| i.set_value("", window, cx));
+                            this.var_val_in.update(cx, |i, cx| i.set_value("", window, cx));
+                            cx.emit(WorkbenchActionEvent::ApiWorkspaceChanged);
+                            cx.notify();
+                        }
+                    })))))
+            .into_any_element()
+    }
+
+    fn render_history(&mut self, ctrl_r: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let history = self.store.read(cx).workspaces.api.history.clone();
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let sel_bg = cx.theme().list_active;
+        let mono = cx.theme().mono_font_family.clone();
+
+        v_flex().id("asb-hist-scroll").flex_1().overflow_y_scroll().p_2().gap_1()
+            .when(history.is_empty(), |el| el.child(div().p_2().text_xs().text_color(muted).child("Sent HTTP requests appear here.")))
+            .when(!history.is_empty(), |el| {
+                el.child(h_flex().justify_end().child(Button::new("asb-hclr").icon(LucideIcon::Trash).label("Clear").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| {
+                    this.store.update(cx, |st, _| { st.workspaces.api.history.clear(); st.workspaces.save_api(); });
+                    cx.notify();
+                }))))
+            })
+            .children(history.into_iter().enumerate().map(|(ix, h)| {
+                let mc = method_color(&h.method, cx);
+                let hm_save = h.method.clone();
+                let hu_save = h.url.clone();
+                v_flex().id(SharedString::from(format!("asb-h-{ix}"))).p_2().gap_0p5().rounded(ctrl_r).cursor_pointer().hover(|s| s.bg(sel_bg))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let rid = format!("req-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                        this.store.update(cx, |st, _| {
+                            if st.workspaces.api.collections.is_empty() {
+                                st.workspaces.api.collections.push(ApiCollection { id: "col-hist".into(), name: "Saved from History".into(), tags: Vec::new(), expanded: true, requests: Vec::new() });
+                            }
+                            st.workspaces.api.collections[0].requests.push(SavedRequest {
+                                id: rid.clone(), name: hu_save.clone(), folder: "History".into(),
+                                method: hm_save.clone(), url: hu_save.clone(), params: Vec::new(), headers: Vec::new(),
+                                auth: ApiAuth { mode: "none".into(), ..Default::default() }, body: String::new(), pre_script: String::new(), test_script: String::new(), tags: Vec::new(),
+                            });
+                            st.workspaces.active_api_request_id = Some(rid.clone());
+                            st.workspaces.save_api();
+                        });
+                        cx.emit(WorkbenchActionEvent::OpenApiRequest(rid));
+                        cx.notify();
+                    }))
+                    .child(h_flex().justify_between()
+                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(mc).child(h.method))
+                        .child(div().text_xs().font_family(mono.clone()).text_color(muted).child(format!("{} · {}ms · {}", h.status, h.elapsed_ms, h.at))))
+                    .child(div().text_xs().text_color(fg).truncate().child(h.url))
+            }))
+            .into_any_element()
+    }
+
+    fn render_tags(&mut self, ctrl_r: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let tags: Vec<_> = {
+            let st = self.store.read(cx);
+            st.workspaces.tags.tags.iter().map(|t| (t.clone(), st.workspaces.tag_usage_count(&t.id))).collect()
+        };
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+
+        v_flex().id("asb-tags-scroll").flex_1().overflow_y_scroll().p_2().gap_2()
+            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("TAG MANAGER"))
+            .child(v_flex().gap_1p5()
+                .child(h_flex().gap_1()
+                    .child(div().flex_1().px_1p5().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.tag_name_in).appearance(false).focus_bordered(false).xsmall()))
+                    .child(Button::new("asb-tadd").icon(LucideIcon::Plus).label("Create").primary().xsmall().on_click(cx.listener(|this, _, window, cx| {
+                        let name = this.tag_name_in.read(cx).value().trim().to_string();
+                        if !name.is_empty() {
+                            let color = TAG_COLOR_PRESETS[this.tag_color_ix % TAG_COLOR_PRESETS.len()].1.to_string();
+                            this.store.update(cx, |st, _| { st.workspaces.add_tag(name, color); });
+                            this.tag_name_in.update(cx, |i, cx| i.set_value("", window, cx));
+                            cx.emit(WorkbenchActionEvent::ApiWorkspaceChanged);
+                            cx.notify();
+                        }
+                    }))))
+                .child(h_flex().gap_1p5().children(TAG_COLOR_PRESETS.iter().enumerate().map(|(ix, (lbl, hex))| {
+                    let c = parse_hex_color(hex).unwrap_or(muted);
+                    let sel = self.tag_color_ix == ix;
+                    div().id(SharedString::from(format!("asb-tc-{lbl}"))).size(px(16.)).rounded_full().bg(c).cursor_pointer()
+                        .border(px(if sel { 2.0 } else { 1.0 })).border_color(if sel { fg } else { c.opacity(0.4) })
+                        .on_click(cx.listener(move |this, _, _, cx| { this.tag_color_ix = ix; cx.notify(); }))
+                }))))
+            .children(tags.into_iter().map(|(t, count)| {
+                let c = parse_hex_color(&t.color).unwrap_or(muted);
+                let tid_rm = t.id.clone();
+                let tid_filter = t.id.clone();
+                h_flex().px_2().py_1().gap_2().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(border.opacity(0.45)).items_center().justify_between()
+                    .child(h_flex().id(SharedString::from(format!("asb-tg-{tid_filter}"))).gap_1p5().items_center().cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.tag_filter = Some(tid_filter.clone());
+                            this.tab = "collections";
+                            cx.notify();
+                        }))
+                        .child(div().size(px(8.)).rounded_full().bg(c))
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(fg).child(t.name))
+                        .child(div().text_xs().text_color(muted).child(format!("({count})"))))
+                    .child(Button::new(SharedString::from(format!("asb-tdel-{}", t.id))).icon(LucideIcon::Trash).ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |st, _| st.workspaces.delete_tag(&tid_rm));
+                        if this.tag_filter.as_deref() == Some(tid_rm.as_str()) { this.tag_filter = None; }
+                        cx.emit(WorkbenchActionEvent::ApiWorkspaceChanged);
+                        cx.notify();
+                    })))
+            }))
+            .into_any_element()
+    }
+}
+
+impl EventEmitter<WorkbenchActionEvent> for ApiSidebarView {}
+
+impl Render for ApiSidebarView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (density, radius_px) = {
+            let st = self.store.read(cx);
+            (st.prefs.density, st.prefs.radius_px)
+        };
+        let _ = density;
+        let ctrl_r = px(control_radius(radius_px));
+        let body = match self.tab {
+            "envs" => self.render_envs(ctrl_r, cx),
+            "history" => self.render_history(ctrl_r, cx),
+            "tags" => self.render_tags(ctrl_r, cx),
+            _ => self.render_collections(ctrl_r, cx),
+        };
+        v_flex().size_full().overflow_hidden()
+            .child(
+                h_flex().p_1p5().gap_1().children([("collections", "Cols"), ("envs", "Envs"), ("history", "Hist"), ("tags", "Tags")].into_iter().map(|(k, lbl)| {
+                    let act = self.tab == k;
+                    Button::new(SharedString::from(format!("asb-tab-{k}"))).label(lbl).xsmall().when(act, |b| b.primary()).when(!act, |b| b.ghost())
+                        .on_click(cx.listener(move |this, _, _, cx| { this.tab = k; cx.notify(); }))
+                })),
+            )
+            .child(body)
+    }
+}
+
+// ============================================================================
+// 2. Full-Width Main Tab (Request Builder + Autosuggestions + Response Viewer)
+// ============================================================================
+
 pub struct ApiClientPanel {
     focus_handle: FocusHandle,
     store: Entity<WorkbenchStore>,
-    workspace: ApiWorkspace,
     active_request_id: Option<String>,
-    side_tab: &'static str, // "collections" | "history" | "env"
-    req_tab: &'static str,  // "params" | "headers" | "auth" | "body" | "pre" | "tests"
-    res_tab: &'static str,  // "pretty" | "raw" | "headers" | "tests" | "console"
+    req_tab: &'static str, // "params" | "headers" | "auth" | "body" | "pre" | "tests"
+    res_tab: &'static str, // "pretty" | "raw" | "headers" | "tests" | "console"
     method: String,
     url_input: Entity<InputState>,
     req_name_input: Entity<InputState>,
@@ -227,6 +646,12 @@ pub struct ApiClientPanel {
     res_raw_editor: Entity<EditorState>,
     params: Vec<KvRow>,
     headers: Vec<KvRow>,
+    req_tags: Vec<String>,
+    tag_picker_open: bool,
+    // Autosuggestion state
+    url_sug_open: bool,
+    url_sug_ix: usize,
+    kv_sug_target: Option<&'static str>, // "key" | "val"
     res_headers: BTreeMap<String, String>,
     res_status: Option<u16>,
     res_ms: u64,
@@ -239,39 +664,73 @@ pub struct ApiClientPanel {
 
 impl ApiClientPanel {
     pub fn new(store: Entity<WorkbenchStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let workspace: ApiWorkspace = load_json(&api_workspace_path()).unwrap_or_default();
-        let first_req = workspace.collections.first().and_then(|c| c.requests.first()).cloned();
-        let (init_id, init_name, init_method, init_url, init_params, init_headers, init_auth, init_body, init_pre, init_test) =
+        let first_req = {
+            let st = store.read(cx);
+            let target_id = st.workspaces.active_api_request_id.clone();
+            target_id.and_then(|id| {
+                st.workspaces.api.collections.iter().flat_map(|c| &c.requests).find(|r| r.id == id).cloned()
+            }).or_else(|| st.workspaces.api.collections.first().and_then(|c| c.requests.first()).cloned())
+        };
+        let (init_id, init_name, init_method, init_url, init_params, init_headers, init_auth, init_body, init_pre, init_test, init_tags) =
             if let Some(r) = first_req {
-                (Some(r.id), r.name, r.method, r.url, r.params, r.headers, r.auth, r.body, r.pre_script, r.test_script)
+                (Some(r.id), r.name, r.method, r.url, r.params, r.headers, r.auth, r.body, r.pre_script, r.test_script, r.tags)
             } else {
-                (None, "Untitled Request".into(), "GET".into(), "https://aaclient.cc.cd/api/v1/stats".into(), Vec::new(), Vec::new(), ApiAuth { mode: "none".into(), ..Default::default() }, String::new(), String::new(), String::new())
+                (None, "Untitled Request".into(), "GET".into(), "{{baseUrl}}/api/v1/health".into(), Vec::new(), Vec::new(), ApiAuth { mode: "none".into(), ..Default::default() }, String::new(), String::new(), String::new(), Vec::new())
             };
 
-        let url_input = cx.new(|cx| InputState::new(window, cx).default_value(init_url).placeholder("{{baseUrl}}/api/v1/..."));
+        let url_input = cx.new(|cx| InputState::new(window, cx).default_value(init_url).placeholder("{{baseUrl}}/api/v1/... (type {{ for variables)"));
         let req_name_input = cx.new(|cx| InputState::new(window, cx).default_value(init_name).placeholder("Request name"));
-        let kv_key_input = cx.new(|cx| InputState::new(window, cx).placeholder("key"));
-        let kv_val_input = cx.new(|cx| InputState::new(window, cx).placeholder("value"));
+        let kv_key_input = cx.new(|cx| InputState::new(window, cx).placeholder("header / param key"));
+        let kv_val_input = cx.new(|cx| InputState::new(window, cx).placeholder("value or {{var}}"));
         let auth_a_input = cx.new(|cx| InputState::new(window, cx).default_value(init_auth.token.clone()).placeholder("token / username / header"));
         let auth_b_input = cx.new(|cx| InputState::new(window, cx).default_value(init_auth.password.clone()).placeholder("password / key value"));
         let body_editor = cx.new(|cx| EditorState::new(window, cx).language("json").line_number(true).default_value(init_body));
         let pre_editor = cx.new(|cx| EditorState::new(window, cx).line_number(true).default_value(init_pre));
         let test_editor = cx.new(|cx| EditorState::new(window, cx).line_number(true).default_value(init_test));
-        let res_pretty_editor = cx.new(|cx| EditorState::new(window, cx).language("json").line_number(true).default_value("// Press Send (Cmd+Enter) to execute the request"));
+        let res_pretty_editor = cx.new(|cx| EditorState::new(window, cx).language("json").line_number(true).default_value("// Press Send (Cmd/Ctrl+Enter) to execute the request"));
         let res_raw_editor = cx.new(|cx| EditorState::new(window, cx).line_number(true));
 
         let sub_url = cx.subscribe_in(&url_input, window, |this, _, ev: &InputEvent, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
-                this.send(window, cx);
+            match ev {
+                InputEvent::PressEnter { .. } => {
+                    this.url_sug_open = false;
+                    this.send(window, cx);
+                }
+                InputEvent::Change => {
+                    this.url_sug_open = true;
+                    this.url_sug_ix = 0;
+                    cx.notify();
+                }
+                InputEvent::Blur => {
+                    this.url_sug_open = false;
+                    cx.notify();
+                }
+                _ => {}
+            }
+        });
+        let sub_kvk = cx.subscribe_in(&kv_key_input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change | InputEvent::Focus) {
+                this.kv_sug_target = Some("key");
+                cx.notify();
+            } else if matches!(ev, InputEvent::Blur) {
+                this.kv_sug_target = None;
+                cx.notify();
+            }
+        });
+        let sub_kvv = cx.subscribe_in(&kv_val_input, window, |this, _, ev: &InputEvent, _, cx| {
+            if matches!(ev, InputEvent::Change | InputEvent::Focus) {
+                this.kv_sug_target = Some("val");
+                cx.notify();
+            } else if matches!(ev, InputEvent::Blur) {
+                this.kv_sug_target = None;
+                cx.notify();
             }
         });
 
         Self {
             focus_handle: cx.focus_handle(),
             store,
-            workspace,
             active_request_id: init_id,
-            side_tab: "collections",
             req_tab: "params",
             res_tab: "pretty",
             method: init_method,
@@ -289,6 +748,11 @@ impl ApiClientPanel {
             res_raw_editor,
             params: init_params,
             headers: init_headers,
+            req_tags: init_tags,
+            tag_picker_open: false,
+            url_sug_open: false,
+            url_sug_ix: 0,
+            kv_sug_target: None,
             res_headers: BTreeMap::new(),
             res_status: None,
             res_ms: 0,
@@ -296,99 +760,130 @@ impl ApiClientPanel {
             test_results: Vec::new(),
             console_logs: Vec::new(),
             status_line: "Ready".into(),
-            _subs: vec![sub_url],
+            _subs: vec![sub_url, sub_kvk, sub_kvv],
         }
     }
 
-    fn save_workspace(&self) {
-        let _ = save_json(&api_workspace_path(), &self.workspace);
+    pub fn load_request_by_id(&mut self, req_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let found = self.store.read(cx).workspaces.api.collections.iter().flat_map(|c| &c.requests).find(|r| r.id == req_id).cloned();
+        if let Some(req) = found {
+            self.load_request(&req, window, cx);
+        }
     }
 
-    fn active_env_vars(&self) -> BTreeMap<String, String> {
-        let mut map = BTreeMap::new();
-        if let Some(id) = &self.workspace.active_env_id {
-            if let Some(env) = self.workspace.environments.iter().find(|e| &e.id == id) {
-                for kv in &env.vars {
-                    if kv.enabled && !kv.key.trim().is_empty() {
-                        map.insert(kv.key.trim().to_string(), kv.value.clone());
-                    }
-                }
+    pub fn sync_from_store(&mut self, cx: &mut Context<Self>) {
+        if let Some(rid) = self.active_request_id.clone() {
+            if let Some(r) = self.store.read(cx).workspaces.api.collections.iter().flat_map(|c| &c.requests).find(|r| r.id == rid) {
+                self.req_tags = r.tags.clone();
             }
         }
-        map
+        cx.notify();
     }
 
-    fn load_request(&mut self, r: &SavedRequest, window: &mut Window, cx: &mut Context<Self>) {
-        self.active_request_id = Some(r.id.clone());
-        self.method = r.method.clone();
-        self.params = r.params.clone();
-        self.headers = r.headers.clone();
-        self.auth_mode = if r.auth.mode.is_empty() { "none".into() } else { r.auth.mode.clone() };
-        self.url_input.update(cx, |i, cx| i.set_value(r.url.clone(), window, cx));
-        self.req_name_input.update(cx, |i, cx| i.set_value(r.name.clone(), window, cx));
-        self.auth_a_input.update(cx, |i, cx| i.set_value(if r.auth.mode == "basic" { r.auth.username.clone() } else if r.auth.mode == "apikey" { r.auth.header_name.clone() } else { r.auth.token.clone() }, window, cx));
-        self.auth_b_input.update(cx, |i, cx| i.set_value(if r.auth.mode == "basic" { r.auth.password.clone() } else { r.auth.token.clone() }, window, cx));
-        self.body_editor.update(cx, |e, cx| e.set_value(r.body.clone(), window, cx));
-        self.pre_editor.update(cx, |e, cx| e.set_value(r.pre_script.clone(), window, cx));
-        self.test_editor.update(cx, |e, cx| e.set_value(r.test_script.clone(), window, cx));
+    fn load_request(&mut self, req: &SavedRequest, window: &mut Window, cx: &mut Context<Self>) {
+        self.active_request_id = Some(req.id.clone());
+        self.method = req.method.clone();
+        self.params = req.params.clone();
+        self.headers = req.headers.clone();
+        self.req_tags = req.tags.clone();
+        self.url_sug_open = false;
+        self.auth_mode = if req.auth.mode.is_empty() { "none".into() } else { req.auth.mode.clone() };
+        self.url_input.update(cx, |i, cx| i.set_value(req.url.clone(), window, cx));
+        self.req_name_input.update(cx, |i, cx| i.set_value(req.name.clone(), window, cx));
+        let a_val = match self.auth_mode.as_str() {
+            "bearer" => req.auth.token.clone(),
+            "basic" => req.auth.username.clone(),
+            "apikey" => req.auth.header_name.clone(),
+            _ => String::new(),
+        };
+        let b_val = match self.auth_mode.as_str() {
+            "basic" => req.auth.password.clone(),
+            "apikey" => req.auth.token.clone(),
+            _ => String::new(),
+        };
+        self.auth_a_input.update(cx, |i, cx| i.set_value(a_val, window, cx));
+        self.auth_b_input.update(cx, |i, cx| i.set_value(b_val, window, cx));
+        self.body_editor.update(cx, |e, cx| e.set_value(req.body.clone(), window, cx));
+        self.pre_editor.update(cx, |e, cx| e.set_value(req.pre_script.clone(), window, cx));
+        self.test_editor.update(cx, |e, cx| e.set_value(req.test_script.clone(), window, cx));
         cx.notify();
     }
 
     fn save_current_request(&mut self, cx: &mut Context<Self>) {
         let name = self.req_name_input.read(cx).value().trim().to_string();
+        let auth = ApiAuth {
+            mode: self.auth_mode.clone(),
+            token: match self.auth_mode.as_str() {
+                "bearer" => self.auth_a_input.read(cx).value().to_string(),
+                "apikey" => self.auth_b_input.read(cx).value().to_string(),
+                _ => String::new(),
+            },
+            username: if self.auth_mode == "basic" { self.auth_a_input.read(cx).value().to_string() } else { String::new() },
+            password: if self.auth_mode == "basic" { self.auth_b_input.read(cx).value().to_string() } else { String::new() },
+            header_name: if self.auth_mode == "apikey" { self.auth_a_input.read(cx).value().to_string() } else { String::new() },
+        };
         let req = SavedRequest {
-            id: self.active_request_id.clone().unwrap_or_else(|| format!("req-{}", uuid::Uuid::new_v4().simple())),
+            id: self.active_request_id.clone().unwrap_or_else(|| format!("req-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])),
             name: if name.is_empty() { "Untitled Request".into() } else { name },
+            folder: "General".into(),
             method: self.method.clone(),
             url: self.url_input.read(cx).value().to_string(),
             params: self.params.clone(),
             headers: self.headers.clone(),
-            auth: ApiAuth {
-                mode: self.auth_mode.clone(),
-                token: if self.auth_mode == "bearer" { self.auth_a_input.read(cx).value().to_string() } else { self.auth_b_input.read(cx).value().to_string() },
-                username: if self.auth_mode == "basic" { self.auth_a_input.read(cx).value().to_string() } else { String::new() },
-                password: if self.auth_mode == "basic" { self.auth_b_input.read(cx).value().to_string() } else { String::new() },
-                header_name: if self.auth_mode == "apikey" { self.auth_a_input.read(cx).value().to_string() } else { String::new() },
-            },
+            auth,
             body: self.body_editor.read(cx).value().to_string(),
             pre_script: self.pre_editor.read(cx).value().to_string(),
             test_script: self.test_editor.read(cx).value().to_string(),
+            tags: self.req_tags.clone(),
         };
-        if self.workspace.collections.is_empty() {
-            self.workspace.collections.push(ApiCollection {
-                id: format!("col-{}", uuid::Uuid::new_v4().simple()),
-                name: "Default Collection".into(),
-                requests: Vec::new(),
-            });
-        }
-        let mut updated = false;
-        for col in &mut self.workspace.collections {
-            if let Some(slot) = col.requests.iter_mut().find(|r| r.id == req.id) {
-                *slot = req.clone();
-                updated = true;
-                break;
+        self.active_request_id = Some(req.id.clone());
+        self.store.update(cx, |st, _| {
+            let mut updated = false;
+            for col in &mut st.workspaces.api.collections {
+                if let Some(ex) = col.requests.iter_mut().find(|r| r.id == req.id) {
+                    let prev_folder = ex.folder.clone();
+                    *ex = req.clone();
+                    ex.folder = prev_folder;
+                    updated = true;
+                    break;
+                }
             }
-        }
-        if !updated {
-            self.workspace.collections[0].requests.push(req.clone());
-        }
-        self.active_request_id = Some(req.id);
-        self.save_workspace();
-        self.status_line = "Saved to collection".into();
-        cx.emit(WorkbenchActionEvent::StatusMessage("Saved API request".into()));
+            if !updated {
+                if st.workspaces.api.collections.is_empty() {
+                    st.workspaces.api.collections.push(ApiCollection {
+                        id: "col-default".into(), name: "My Collection".into(), tags: Vec::new(), expanded: true, requests: Vec::new(),
+                    });
+                }
+                st.workspaces.api.collections[0].requests.push(req);
+            }
+            st.workspaces.active_api_request_id = self.active_request_id.clone();
+            st.workspaces.save_api();
+        });
+        cx.emit(WorkbenchActionEvent::ApiWorkspaceChanged);
+        cx.emit(WorkbenchActionEvent::StatusMessage("Saved request to collection".into()));
         cx.notify();
     }
 
-    fn build_effective_request(&mut self, cx: &App) -> (String, BTreeMap<String, String>, Option<String>) {
-        let mut vars = self.active_env_vars();
-        let mut hdrs = BTreeMap::new();
-        for kv in &self.headers {
-            if kv.enabled && !kv.key.trim().is_empty() {
-                hdrs.insert(interpolate(&kv.key, &vars), interpolate(&kv.value, &vars));
+    fn set_env_var(&mut self, key: String, val: String, cx: &mut Context<Self>) {
+        self.store.update(cx, |st, _| {
+            let eid = st.workspaces.api.active_env_id.clone();
+            if let Some(env) = st.workspaces.api.environments.iter_mut().find(|e| Some(&e.id) == eid.as_ref()) {
+                if let Some(ex) = env.vars.iter_mut().find(|kv| kv.key == key) {
+                    ex.value = val;
+                    ex.enabled = true;
+                } else {
+                    env.vars.push(KvRow { key, value: val, enabled: true, secret: false });
+                }
+                st.workspaces.save_api();
             }
-        }
+        });
+    }
+
+    fn build_effective_request(&mut self, cx: &mut Context<Self>) -> (String, BTreeMap<String, String>, Option<String>) {
+        let mut vars = self.store.read(cx).workspaces.api.effective_vars();
+        let mut hdrs = BTreeMap::new();
         self.console_logs.clear();
-        // Run pre-request script lines
+
         let pre = self.pre_editor.read(cx).value().to_string();
         for line in pre.lines() {
             let t = line.trim();
@@ -399,7 +894,7 @@ impl ApiClientPanel {
                     let kk = parse_quoted_arg(k);
                     let vv = parse_quoted_arg(v);
                     vars.insert(kk.clone(), vv.clone());
-                    self.set_env_var(kk, vv);
+                    self.set_env_var(kk, vv, cx);
                 }
             } else if let Some(rest) = t.strip_prefix("header.set(").and_then(|s| s.strip_suffix(')')) {
                 if let Some((k, v)) = rest.split_once(',') {
@@ -407,12 +902,28 @@ impl ApiClientPanel {
                 }
             }
         }
+
+        let mut url = interpolate(&self.url_input.read(cx).value(), &vars);
+        let active_params: Vec<_> = self.params.iter().filter(|p| p.enabled && !p.key.trim().is_empty()).collect();
+        if !active_params.is_empty() {
+            let sep = if url.contains('?') { '&' } else { '?' };
+            let qs: Vec<String> = active_params
+                .into_iter()
+                .map(|p| format!("{}={}", interpolate(&p.key, &vars), interpolate(&p.value, &vars)))
+                .collect();
+            url.push(sep);
+            url.push_str(&qs.join("&"));
+        }
+
+        for h in &self.headers {
+            if h.enabled && !h.key.trim().is_empty() {
+                hdrs.insert(interpolate(&h.key, &vars), interpolate(&h.value, &vars));
+            }
+        }
         match self.auth_mode.as_str() {
             "bearer" => {
                 let tok = interpolate(&self.auth_a_input.read(cx).value(), &vars);
-                if !tok.is_empty() {
-                    hdrs.insert("Authorization".into(), format!("Bearer {tok}"));
-                }
+                if !tok.is_empty() { hdrs.insert("Authorization".into(), format!("Bearer {tok}")); }
             }
             "basic" => {
                 let u = interpolate(&self.auth_a_input.read(cx).value(), &vars);
@@ -420,140 +931,123 @@ impl ApiClientPanel {
                 hdrs.insert("Authorization".into(), format!("Basic {}", base64_encode(format!("{u}:{p}").as_bytes())));
             }
             "apikey" => {
-                let hn = interpolate(&self.auth_a_input.read(cx).value(), &vars);
-                let hv = interpolate(&self.auth_b_input.read(cx).value(), &vars);
-                if !hn.is_empty() {
-                    hdrs.insert(hn, hv);
-                }
+                let name = interpolate(&self.auth_a_input.read(cx).value(), &vars);
+                let val = interpolate(&self.auth_b_input.read(cx).value(), &vars);
+                if !name.is_empty() { hdrs.insert(name, val); }
             }
             _ => {}
         }
 
-        let mut url = interpolate(&self.url_input.read(cx).value(), &vars);
-        let qs: Vec<String> = self
-            .params
-            .iter()
-            .filter(|kv| kv.enabled && !kv.key.trim().is_empty())
-            .map(|kv| format!("{}={}", interpolate(&kv.key, &vars), interpolate(&kv.value, &vars)))
-            .collect();
-        if !qs.is_empty() {
-            url.push(if url.contains('?') { '&' } else { '?' });
-            url.push_str(&qs.join("&"));
-        }
-
-        let body_raw = interpolate(&self.body_editor.read(cx).value(), &vars);
-        let body = if body_raw.trim().is_empty() || matches!(self.method.as_str(), "GET" | "HEAD") {
+        let raw_body = interpolate(&self.body_editor.read(cx).value(), &vars);
+        let body = if raw_body.trim().is_empty() || matches!(self.method.as_str(), "GET" | "HEAD") {
             None
         } else {
-            if !hdrs.contains_key("Content-Type") {
-                hdrs.insert("Content-Type".into(), "application/json".into());
-            }
-            Some(body_raw)
+            hdrs.entry("Content-Type".into()).or_insert_with(|| "application/json".into());
+            Some(raw_body)
         };
         (url, hdrs, body)
     }
 
-    fn set_env_var(&mut self, key: String, value: String) {
-        let env_id = self.workspace.active_env_id.clone().or_else(|| self.workspace.environments.first().map(|e| e.id.clone()));
-        let Some(eid) = env_id else { return };
-        if let Some(env) = self.workspace.environments.iter_mut().find(|e| e.id == eid) {
-            if let Some(slot) = env.vars.iter_mut().find(|v| v.key == key) {
-                slot.value = value;
-                slot.enabled = true;
-            } else {
-                env.vars.push(KvRow { key, value, enabled: true });
-            }
-        }
-    }
-
-    fn evaluate_tests(&mut self, status: u16, elapsed_ms: u64, body: &str, json_val: Option<&Value>, cx: &App) {
+    fn run_tests(&mut self, status: u16, ms: u64, body: &str, json_val: Option<&Value>, cx: &mut Context<Self>) {
         self.test_results.clear();
         let script = self.test_editor.read(cx).value().to_string();
         for line in script.lines() {
             let t = line.trim();
-            if t.is_empty() || t.starts_with("//") {
-                continue;
-            }
+            if t.is_empty() || t.starts_with("//") { continue; }
             if let Some(rest) = t.strip_prefix("log(").and_then(|s| s.strip_suffix(')')) {
                 self.console_logs.push(format!("[test] {}", parse_quoted_arg(rest)));
-                continue;
-            }
-            if let Some(rest) = t.strip_prefix("env.set(").and_then(|s| s.strip_suffix(')')) {
-                if let Some((k, v)) = rest.split_once(',') {
-                    let kk = parse_quoted_arg(k);
-                    let expr = v.trim();
-                    let resolved = if let Some(path) = expr.strip_prefix("json.") {
-                        json_val.and_then(|jv| json_path_lookup(jv, path)).map(|x| x.as_str().map(str::to_string).unwrap_or_else(|| x.to_string())).unwrap_or_default()
-                    } else {
-                        parse_quoted_arg(expr)
-                    };
-                    self.set_env_var(kk.clone(), resolved.clone());
-                    self.console_logs.push(format!("[env] {kk} = {resolved}"));
+            } else if let Some(rest) = t.strip_prefix("expect status ==").map(str::trim) {
+                let want = rest.parse::<u16>().unwrap_or(0);
+                self.test_results.push(TestResult { assertion: t.into(), passed: status == want, detail: format!("got {status}") });
+            } else if let Some(rest) = t.strip_prefix("expect time <").map(str::trim) {
+                let limit = rest.parse::<u64>().unwrap_or(0);
+                self.test_results.push(TestResult { assertion: t.into(), passed: ms < limit, detail: format!("{ms} ms") });
+            } else if let Some(rest) = t.strip_prefix("expect body contains").map(str::trim) {
+                let needle = parse_quoted_arg(rest);
+                self.test_results.push(TestResult { assertion: t.into(), passed: body.contains(&needle), detail: if body.contains(&needle) { "matched".into() } else { "not found".into() } });
+            } else if let Some(rest) = t.strip_prefix("expect json.") {
+                if let Some((path, rhs)) = rest.split_once("==") {
+                    let want = parse_quoted_arg(rhs);
+                    let got = json_val
+                        .and_then(|v| json_path_lookup(v, path.trim()))
+                        .map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))
+                        .unwrap_or_else(|| "<missing>".into());
+                    self.test_results.push(TestResult { assertion: t.into(), passed: got == want, detail: format!("got {got}") });
                 }
-                continue;
-            }
-            if let Some(expr) = t.strip_prefix("expect ") {
-                if let Some(rhs) = expr.strip_prefix("status ==").map(str::trim) {
-                    let exp = rhs.parse::<u16>().unwrap_or(0);
-                    self.test_results.push(TestResult { assertion: t.into(), passed: status == exp, detail: format!("got {status}") });
-                } else if let Some(rhs) = expr.strip_prefix("time <").map(str::trim) {
-                    let exp = rhs.parse::<u64>().unwrap_or(0);
-                    self.test_results.push(TestResult { assertion: t.into(), passed: elapsed_ms < exp, detail: format!("got {elapsed_ms} ms") });
-                } else if let Some(rhs) = expr.strip_prefix("body contains").map(str::trim) {
-                    let needle = parse_quoted_arg(rhs);
-                    self.test_results.push(TestResult { assertion: t.into(), passed: body.contains(&needle), detail: if body.contains(&needle) { "matched".into() } else { format!("missing '{needle}'") } });
-                } else if let Some(rest) = expr.strip_prefix("json.") {
-                    if let Some((path, rhs)) = rest.split_once("==") {
-                        let exp = parse_quoted_arg(rhs);
-                        let actual = json_val.and_then(|jv| json_path_lookup(jv, path.trim())).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_else(|| "<missing>".into());
-                        self.test_results.push(TestResult { assertion: t.into(), passed: actual == exp, detail: format!("got '{actual}'") });
-                    }
+            } else if let Some(rest) = t.strip_prefix("env.set(").and_then(|s| s.strip_suffix(')')) {
+                if let Some((k, rhs)) = rest.split_once(',') {
+                    let kk = parse_quoted_arg(k);
+                    let rhs = rhs.trim();
+                    let vv = if let Some(jpath) = rhs.strip_prefix("json.") {
+                        json_val.and_then(|v| json_path_lookup(v, jpath)).map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default()
+                    } else {
+                        parse_quoted_arg(rhs)
+                    };
+                    self.set_env_var(kk.clone(), vv.clone(), cx);
+                    self.console_logs.push(format!("[test] env.set({kk} = {vv})"));
                 }
             }
         }
     }
 
-    pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.store.read(cx).registry.is_enabled("driver-http-rest") {
+    fn copy_curl(&mut self, cx: &mut Context<Self>) {
+        let (url, hdrs, body) = self.build_effective_request(cx);
+        let mut parts = vec![format!("curl -X {} '{}'", self.method, url)];
+        for (k, v) in hdrs {
+            parts.push(format!("-H '{k}: {v}'"));
+        }
+        if let Some(b) = body {
+            parts.push(format!("-d '{}'", b.replace('\'', "'\\''")));
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(parts.join(" \\\n  ")));
+        cx.emit(WorkbenchActionEvent::StatusMessage("Copied request as cURL".into()));
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_driver = self.store.read(cx).registry.is_enabled("driver-http-rest");
+        if !has_driver {
             self.status_line = "HTTP REST Driver required".into();
             self.res_pretty_editor.update(cx, |ed, cx| ed.set_value("// Install 'driver-http-rest' from Extensions to execute live requests.", window, cx));
-            cx.emit(WorkbenchActionEvent::StatusMessage("Install HTTP REST Driver first".into()));
+            cx.emit(WorkbenchActionEvent::StatusMessage("Install HTTP REST Driver (driver-http-rest) first".into()));
             cx.notify();
             return;
         }
+        self.url_sug_open = false;
         let (url, hdrs, body) = self.build_effective_request(cx);
         match http_request(&self.method, &url, &hdrs, body.as_deref()) {
             Ok(out) => {
                 self.res_status = Some(out.status);
                 self.res_ms = out.elapsed_ms;
                 self.res_bytes = out.body.len();
-                self.res_headers = out.headers;
+                self.res_headers = out.headers.into_iter().collect();
                 let json_val = serde_json::from_str::<Value>(&out.body).ok();
                 let pretty = json_val.as_ref().and_then(|v| serde_json::to_string_pretty(v).ok()).unwrap_or_else(|| out.body.clone());
-                self.evaluate_tests(out.status, out.elapsed_ms, &out.body, json_val.as_ref(), cx);
-                let passed = self.test_results.iter().filter(|r| r.passed).count();
-                let total_t = self.test_results.len();
-                self.status_line = if total_t > 0 {
-                    format!("HTTP {} · {} ms · {} B · tests {passed}/{total_t}", out.status, out.elapsed_ms, out.body.len())
+                self.run_tests(out.status, out.elapsed_ms, &out.body, json_val.as_ref(), cx);
+                let pass_n = self.test_results.iter().filter(|r| r.passed).count();
+                let tot_n = self.test_results.len();
+                self.status_line = if tot_n > 0 {
+                    format!("{} · {} ms · {} B · Tests {pass_n}/{tot_n}", out.status, out.elapsed_ms, out.body.len())
                 } else {
-                    format!("HTTP {} · {} ms · {} B", out.status, out.elapsed_ms, out.body.len())
+                    format!("{} · {} ms · {} B", out.status, out.elapsed_ms, out.body.len())
                 };
                 self.res_pretty_editor.update(cx, |ed, cx| ed.set_value(pretty, window, cx));
                 self.res_raw_editor.update(cx, |ed, cx| ed.set_value(out.body, window, cx));
-                self.workspace.history.insert(0, HistoryEntry {
+                let entry = HistoryEntry {
                     method: self.method.clone(),
                     url: url.clone(),
                     status: out.status,
                     elapsed_ms: out.elapsed_ms,
-                    at: chrono::Utc::now().format("%H:%M:%S").to_string(),
-                });
-                self.workspace.history.truncate(50);
-                self.save_workspace();
+                    at: chrono::Local::now().format("%H:%M:%S").to_string(),
+                };
                 self.store.update(cx, |st, cx| {
+                    st.workspaces.api.history.insert(0, entry);
+                    st.workspaces.api.history.truncate(60);
+                    st.workspaces.save_api();
                     st.push_log(format!("HTTP {} {} -> {} ({} ms)", self.method, url, out.status, out.elapsed_ms));
                     cx.notify();
                 });
                 cx.emit(WorkbenchActionEvent::LogsUpdated);
+                cx.emit(WorkbenchActionEvent::ApiWorkspaceChanged);
             }
             Err(e) => {
                 self.res_status = None;
@@ -562,19 +1056,6 @@ impl ApiClientPanel {
             }
         }
         cx.notify();
-    }
-
-    fn copy_curl(&mut self, cx: &mut Context<Self>) {
-        let (url, hdrs, body) = self.build_effective_request(cx);
-        let mut parts = vec![format!("curl -X {} '{}'", self.method, url.replace('\'', "'\\''"))];
-        for (k, v) in hdrs {
-            parts.push(format!("-H '{}: {}'", k, v.replace('\'', "'\\''")));
-        }
-        if let Some(b) = body {
-            parts.push(format!("-d '{}'", b.replace('\'', "'\\''")));
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(parts.join(" \\\n  ")));
-        cx.emit(WorkbenchActionEvent::StatusMessage("Copied cURL command".into()));
     }
 }
 
@@ -597,9 +1078,19 @@ impl Panel for ApiClientPanel {
 
 impl Render for ApiClientPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (has_driver, http_manifest, density, radius_px) = {
+        let (has_driver, http_manifest, density, radius_px, env_vars, saved_urls, all_tags, active_env_name) = {
             let st = self.store.read(cx);
-            (st.registry.is_enabled("driver-http-rest"), st.find_catalog_manifest("driver-http-rest"), st.prefs.density, st.prefs.radius_px)
+            let ename = st.workspaces.api.active_env_id.as_ref().and_then(|id| st.workspaces.api.environments.iter().find(|e| &e.id == id)).map(|e| e.name.clone()).unwrap_or_else(|| "No Env".into());
+            (
+                st.registry.is_enabled("driver-http-rest"),
+                st.find_catalog_manifest("driver-http-rest"),
+                st.prefs.density,
+                st.prefs.radius_px,
+                st.workspaces.api.effective_vars(),
+                st.workspaces.api.all_request_urls(),
+                st.workspaces.tags.tags.clone(),
+                ename,
+            )
         };
         let ctrl_sz = control_size(density);
         let ctrl_r = px(control_radius(radius_px));
@@ -608,144 +1099,34 @@ impl Render for ApiClientPanel {
         let border = cx.theme().border;
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
-        let ring = cx.theme().ring;
-        let sel_bg = cx.theme().list_active;
         let warn = cx.theme().warning;
         let mono = cx.theme().mono_font_family.clone();
 
-        let method_color = |m: &str| match m {
-            "GET" => cx.theme().success,
-            "POST" => cx.theme().warning,
-            "PUT" | "PATCH" => Hsla::from(rgba(0x60a5faff)),
-            "DELETE" => cx.theme().danger,
-            _ => muted,
+        let url_raw = self.url_input.read(cx).value().to_string();
+        let url_sugs: Vec<Suggestion> = if self.url_sug_open {
+            api_url_suggestions(&url_raw, &env_vars, &saved_urls, 8)
+        } else {
+            Vec::new()
         };
 
-        let active_env_name = self.workspace.active_env_id.as_ref().and_then(|id| self.workspace.environments.iter().find(|e| &e.id == id)).map(|e| e.name.clone()).unwrap_or_else(|| "No Env".into());
-
-        // Left Sidebar: Collections | History | Env
-        let side_content: AnyElement = match self.side_tab {
-            "history" => v_flex().id("api-hist-list").flex_1().overflow_y_scroll().p_2().gap_1()
-                .when(self.workspace.history.is_empty(), |el| el.child(div().p_2().text_xs().text_color(muted).child("No requests sent yet.")))
-                .children(self.workspace.history.iter().cloned().enumerate().map(|(ix, h)| {
-                    let mc = method_color(&h.method);
-                    let hm_click = h.method.clone();
-                    let hu_click = h.url.clone();
-                    let hm_lbl = h.method.clone();
-                    let hu_lbl = h.url.clone();
-                    v_flex().id(SharedString::from(format!("api-h-{ix}"))).p_2().gap_0p5().rounded(ctrl_r).cursor_pointer().hover(|s| s.bg(sel_bg))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.method = hm_click.clone();
-                            this.url_input.update(cx, |i, cx| i.set_value(hu_click.clone(), window, cx));
-                            cx.notify();
-                        }))
-                        .child(h_flex().justify_between()
-                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(mc).child(hm_lbl))
-                            .child(div().text_xs().font_family(mono.clone()).text_color(muted).child(format!("{} · {}ms", h.status, h.elapsed_ms))))
-                        .child(div().text_xs().text_color(fg).truncate().child(hu_lbl))
-                }))
-                .into_any_element(),
-            "env" => {
-                let envs = self.workspace.environments.clone();
-                let active_id = self.workspace.active_env_id.clone();
-                let cur_vars = active_id.as_ref().and_then(|id| envs.iter().find(|e| &e.id == id)).map(|e| e.vars.clone()).unwrap_or_default();
-                v_flex().id("api-env-pane").flex_1().overflow_y_scroll().p_2().gap_2()
-                    .child(h_flex().gap_1().flex_wrap().children(envs.into_iter().map(|env| {
-                        let is_act = active_id.as_deref() == Some(env.id.as_str());
-                        let eid = env.id.clone();
-                        Button::new(SharedString::from(format!("api-env-{eid}"))).label(env.name).xsmall().when(is_act, |b| b.primary()).when(!is_act, |b| b.ghost())
-                            .on_click(cx.listener(move |this, _, _, cx| { this.workspace.active_env_id = Some(eid.clone()); this.save_workspace(); cx.notify(); }))
-                    })))
-                    .child(div().text_xs().text_color(muted).child("Use {{varName}} anywhere in URL, headers, auth, or body."))
-                    .children(cur_vars.into_iter().enumerate().map(|(ix, kv)| {
-                        let k_rm = kv.key.clone();
-                        h_flex().px_2().py_1().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(border.opacity(0.4)).justify_between().gap_1()
-                            .child(div().text_xs().font_family(mono.clone()).text_color(fg).truncate().child(format!("{} = {}", kv.key, kv.value)))
-                            .child(Button::new(SharedString::from(format!("api-ev-x-{ix}"))).icon(LucideIcon::X).ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(eid) = this.workspace.active_env_id.clone() {
-                                    if let Some(env) = this.workspace.environments.iter_mut().find(|e| e.id == eid) {
-                                        env.vars.retain(|v| v.key != k_rm);
-                                        this.save_workspace();
-                                    }
-                                }
-                                cx.notify();
-                            })))
-                    }))
-                    .child(h_flex().gap_1()
-                        .child(div().flex_1().min_w_0().px_1p5().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.kv_key_input).appearance(false).focus_bordered(false).xsmall()))
-                        .child(div().flex_1().min_w_0().px_1p5().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.kv_val_input).appearance(false).focus_bordered(false).xsmall()))
-                        .child(Button::new("api-ev-add").icon(LucideIcon::Plus).outline().xsmall().on_click(cx.listener(|this, _, window, cx| {
-                            let k = this.kv_key_input.read(cx).value().trim().to_string();
-                            let v = this.kv_val_input.read(cx).value().to_string();
-                            if !k.is_empty() {
-                                this.set_env_var(k, v);
-                                this.save_workspace();
-                                this.kv_key_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                this.kv_val_input.update(cx, |i, cx| i.set_value("", window, cx));
-                                cx.notify();
-                            }
-                        }))))
-                    .into_any_element()
+        let kv_key_raw = self.kv_key_input.read(cx).value().to_string();
+        let kv_val_raw = self.kv_val_input.read(cx).value().to_string();
+        let kv_sugs: Vec<Suggestion> = if self.req_tab == "headers" {
+            match self.kv_sug_target {
+                Some("key") => http_header_name_suggestions(&kv_key_raw, 8),
+                Some("val") => http_header_value_suggestions(&kv_key_raw, &kv_val_raw, &env_vars, 8),
+                _ => Vec::new(),
             }
-            _ => {
-                let cols = self.workspace.collections.clone();
-                v_flex().id("api-col-list").flex_1().overflow_y_scroll().p_2().gap_2()
-                    .child(h_flex().justify_between().items_center()
-                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("Collections"))
-                        .child(Button::new("api-new-req").icon(LucideIcon::Plus).tooltip("New Request").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| {
-                            let r = SavedRequest {
-                                id: format!("req-{}", uuid::Uuid::new_v4().simple()),
-                                name: "New Request".into(),
-                                method: "GET".into(),
-                                url: "{{baseUrl}}/api/v1/health".into(),
-                                params: Vec::new(),
-                                headers: Vec::new(),
-                                auth: ApiAuth { mode: "none".into(), ..Default::default() },
-                                body: String::new(),
-                                pre_script: String::new(),
-                                test_script: String::new(),
-                            };
-                            this.load_request(&r, window, cx);
-                        }))))
-                    .children(cols.into_iter().map(|col| {
-                        v_flex().gap_0p5()
-                            .child(div().px_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(col.name))
-                            .children(col.requests.into_iter().map(|req| {
-                                let is_act = self.active_request_id.as_deref() == Some(req.id.as_str());
-                                let mc = method_color(&req.method);
-                                let req_load = req.clone();
-                                h_flex().id(SharedString::from(format!("api-r-{}", req.id))).px_2().py_1p5().gap_1p5().rounded(ctrl_r).cursor_pointer().items_center()
-                                    .border_1().border_color(if is_act { ring } else { Hsla::from(rgba(0x00000000)) })
-                                    .when(is_act, |el| el.bg(sel_bg))
-                                    .hover(|s| s.bg(sel_bg.opacity(0.65)))
-                                    .on_click(cx.listener(move |this, _, window, cx| this.load_request(&req_load, window, cx)))
-                                    .child(div().w(px(36.)).text_xs().font_weight(FontWeight::BOLD).font_family(mono.clone()).text_color(mc).child(req.method))
-                                    .child(div().text_xs().text_color(fg).truncate().flex_1().child(req.name))
-                            }))
-                    }))
-                    .into_any_element()
-            }
+        } else {
+            Vec::new()
         };
 
-        let side_pane = v_flex()
-            .w(px(248.))
-            .flex_none()
-            .h_full()
-            .bg(bar_bg)
-            .border_r_1()
-            .border_color(border.opacity(0.35))
-            .child(
-                h_flex().p_1p5().gap_1().children([("collections", "Collections"), ("history", "History"), ("env", "Env")].into_iter().map(|(k, lbl)| {
-                    let act = self.side_tab == k;
-                    Button::new(SharedString::from(format!("api-stab-{k}"))).label(lbl).xsmall().when(act, |b| b.primary()).when(!act, |b| b.ghost())
-                        .on_click(cx.listener(move |this, _, _, cx| { this.side_tab = k; cx.notify(); }))
-                })),
-            )
-            .child(side_content);
-
-        // Request builder tab body
         let kv_editor = |rows: &[KvRow], is_params: bool, cx: &mut Context<Self>| -> AnyElement {
             let list = rows.to_vec();
+            let sugs = kv_sugs.clone();
+            let sug_tgt = self.kv_sug_target;
+            let key_in = self.kv_key_input.clone();
+            let val_in = self.kv_val_input.clone();
             v_flex().id(if is_params { "api-params-ed" } else { "api-hdrs-ed" }).size_full().overflow_y_scroll().p_2p5().gap_1p5()
                 .children(list.into_iter().enumerate().map(|(ix, kv)| {
                     h_flex().px_2().py_1().gap_2().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(border.opacity(0.4)).justify_between().items_center()
@@ -770,12 +1151,22 @@ impl Render for ApiClientPanel {
                         let v = this.kv_val_input.read(cx).value().to_string();
                         if !k.is_empty() {
                             let target = if is_params { &mut this.params } else { &mut this.headers };
-                            target.push(KvRow { key: k, value: v, enabled: true });
+                            target.push(KvRow { key: k, value: v, enabled: true, secret: false });
                             this.kv_key_input.update(cx, |i, cx| i.set_value("", window, cx));
                             this.kv_val_input.update(cx, |i, cx| i.set_value("", window, cx));
+                            this.kv_sug_target = None;
                             cx.notify();
                         }
                     }))))
+                .when(!sugs.is_empty(), |el| {
+                    el.child(render_suggestion_list("api-kv-sug", &sugs, 0, ctrl_r, cx, move |ins, window, cx| {
+                        if sug_tgt == Some("key") {
+                            key_in.update(cx, |i, cx| i.set_value(ins.clone(), window, cx));
+                        } else {
+                            val_in.update(cx, |i, cx| i.set_value(ins.clone(), window, cx));
+                        }
+                    }))
+                })
                 .into_any_element()
         };
 
@@ -833,11 +1224,26 @@ impl Render for ApiClientPanel {
             _ => div().size_full().child(Editor::new(&self.res_pretty_editor).size_full().readonly(true).bordered(false)).into_any_element(),
         };
 
-        let main_pane = v_flex()
-            .flex_1()
-            .min_w_0()
-            .h_full()
+        let url_in_cb = self.url_input.clone();
+        v_flex()
+            .id("api-studio-root")
+            .relative()
+            .size_full()
             .bg(body_bg)
+            .overflow_hidden()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let m = ev.keystroke.modifiers;
+                if (m.platform || m.control) && ev.keystroke.key == "enter" {
+                    this.send(window, cx);
+                    cx.stop_propagation();
+                } else if (m.platform || m.control) && ev.keystroke.key == "s" {
+                    this.save_current_request(cx);
+                    cx.stop_propagation();
+                } else if ev.keystroke.key == "escape" && this.url_sug_open {
+                    this.url_sug_open = false;
+                    cx.notify();
+                }
+            }))
             .when(!has_driver, |el| {
                 el.child(
                     h_flex().px_3().py_1p5().gap_2().bg(bar_bg).items_center().justify_between()
@@ -849,41 +1255,76 @@ impl Render for ApiClientPanel {
                         }),
                 )
             })
-            // Request name + environment bar
+            // Request name, assigned tags, env indicator & Save/cURL
             .child(
-                h_flex().px_3().pt_2().gap_2().items_center().justify_between()
-                    .child(div().w(px(260.)).px_2().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input.opacity(0.6)).child(Input::new(&self.req_name_input).appearance(false).focus_bordered(false).xsmall()))
+                h_flex().px_3().pt_2().gap_2().items_center().justify_between().flex_wrap()
+                    .child(
+                        h_flex().gap_2().items_center().flex_wrap()
+                            .child(div().w(px(250.)).px_2().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input.opacity(0.6)).child(Input::new(&self.req_name_input).appearance(false).focus_bordered(false).xsmall()))
+                            .children(self.req_tags.iter().filter_map(|tid| all_tags.iter().find(|t| &t.id == tid)).map(|t| {
+                                let c = parse_hex_color(&t.color).unwrap_or(muted);
+                                div().px_1p5().py_0p5().rounded(ctrl_r).bg(c.opacity(0.18)).border_1().border_color(c.opacity(0.5)).text_xs().text_color(c).child(t.name.clone())
+                            }))
+                            .child(Button::new("api-tag-pick").icon(LucideIcon::Tag).label("Tags").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| { this.tag_picker_open = !this.tag_picker_open; cx.notify(); }))),
+                    )
                     .child(h_flex().gap_2().items_center()
                         .child(div().px_2().py_0p5().rounded(ctrl_r).bg(bar_bg).border_1().border_color(border.opacity(0.5)).text_xs().text_color(muted).child(format!("Env: {active_env_name}")))
                         .child(Button::new("api-save").icon(LucideIcon::Save).label("Save").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| this.save_current_request(cx))))
                         .child(Button::new("api-curl").icon(LucideIcon::Copy).label("cURL").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| this.copy_curl(cx))))),
             )
-            // Method + URL + Send
+            .when(self.tag_picker_open, |el| {
+                el.child(h_flex().px_3().pt_1p5().gap_1p5().flex_wrap().children(all_tags.into_iter().map(|t| {
+                    let tid = t.id.clone();
+                    let active = self.req_tags.contains(&tid);
+                    let c = parse_hex_color(&t.color).unwrap_or(muted);
+                    div().id(SharedString::from(format!("api-tp-{tid}"))).px_2().py_0p5().rounded(ctrl_r).cursor_pointer()
+                        .bg(c.opacity(if active { 0.32 } else { 0.12 })).border_1().border_color(c.opacity(if active { 0.9 } else { 0.35 }))
+                        .text_xs().text_color(c)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(pos) = this.req_tags.iter().position(|x| x == &tid) { this.req_tags.remove(pos); }
+                            else { this.req_tags.push(tid.clone()); }
+                            if let Some(rid) = this.active_request_id.clone() {
+                                this.store.update(cx, |st, _| st.workspaces.toggle_request_tag(&rid, &tid));
+                                cx.emit(WorkbenchActionEvent::ApiWorkspaceChanged);
+                            }
+                            cx.notify();
+                        }))
+                        .child(format!("{} {}", if active { "✓" } else { "+" }, t.name))
+                })))
+            })
+            // Method + URL (with autosuggest) + Send
             .child(
-                h_flex().p_2p5().gap_2().items_center()
+                v_flex().px_3().py_2().gap_1()
                     .child(
-                        Button::new("api-method")
-                            .label(self.method.clone())
-                            .tooltip("Cycle HTTP method")
-                            .outline()
-                            .with_size(ctrl_sz)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.method = match this.method.as_str() {
-                                    "GET" => "POST",
-                                    "POST" => "PUT",
-                                    "PUT" => "PATCH",
-                                    "PATCH" => "DELETE",
-                                    "DELETE" => "HEAD",
-                                    "HEAD" => "OPTIONS",
-                                    _ => "GET",
-                                }.into();
+                        h_flex().gap_2().items_center()
+                            .child(
+                                Button::new("api-method")
+                                    .label(self.method.clone())
+                                    .tooltip("Cycle HTTP method")
+                                    .outline()
+                                    .with_size(ctrl_sz)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.method = match this.method.as_str() {
+                                            "GET" => "POST", "POST" => "PUT", "PUT" => "PATCH",
+                                            "PATCH" => "DELETE", "DELETE" => "HEAD", "HEAD" => "OPTIONS", _ => "GET",
+                                        }.into();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().flex_1().min_w(px(180.)).px_2().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.url_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
+                            .child(Button::new("api-url-sug-btn").icon(LucideIcon::Sparkles).tooltip("Show URL & {{variable}} suggestions").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
+                                this.url_sug_open = !this.url_sug_open;
                                 cx.notify();
-                            })),
+                            })))
+                            .child(Button::new("api-send").icon(LucideIcon::Play).label("Send").primary().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))),
                     )
-                    .child(div().flex_1().min_w(px(180.)).px_2().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.url_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
-                    .child(Button::new("api-send").icon(LucideIcon::Play).label("Send").primary().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| this.send(window, cx)))),
+                    .when(!url_sugs.is_empty(), |el| {
+                        el.child(render_suggestion_list("api-url-sug", &url_sugs, self.url_sug_ix, ctrl_r, cx, move |ins, window, cx| {
+                            url_in_cb.update(cx, |i, cx| i.set_value(ins.clone(), window, cx));
+                        }))
+                    }),
             )
-            // Split: Request Tabs / Response Tabs
+            // Split: Request Tabs / Response Tabs (100% full width!)
             .child(
                 div().flex_1().min_h_0().size_full().child(
                     v_resizable("api-studio-split")
@@ -920,24 +1361,6 @@ impl Render for ApiClientPanel {
                             ),
                         ),
                 ),
-            );
-
-        h_flex()
-            .id("api-studio-root")
-            .size_full()
-            .bg(body_bg)
-            .overflow_hidden()
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                let m = ev.keystroke.modifiers;
-                if (m.platform || m.control) && ev.keystroke.key == "enter" {
-                    this.send(window, cx);
-                    cx.stop_propagation();
-                } else if (m.platform || m.control) && ev.keystroke.key == "s" {
-                    this.save_current_request(cx);
-                    cx.stop_propagation();
-                }
-            }))
-            .child(side_pane)
-            .child(main_pane)
+            )
     }
 }

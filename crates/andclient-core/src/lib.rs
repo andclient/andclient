@@ -542,6 +542,8 @@ pub struct UiPreferences {
     pub font_size_px: f32,
     pub ui_font: String,
     pub mono_font: String,
+    #[serde(default)]
+    pub terminal_font: String,
     pub keymap: KeymapPreset,
     pub developer_mode: bool,
     pub crash_reports_enabled: bool,
@@ -580,6 +582,7 @@ impl Default for UiPreferences {
             font_size_px: 13.0,
             ui_font: ".SystemUIFont".to_string(),
             mono_font: "Menlo".to_string(),
+            terminal_font: String::new(),
             keymap: KeymapPreset::Standard,
             developer_mode: false,
             crash_reports_enabled: true,

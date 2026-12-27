@@ -949,6 +949,32 @@ impl Render for SettingsPanel {
                         }),
                     ));
                 }
+                if self.matches_query("Terminal Font Nerd Font", "Monospace icons powerline glyphs terminal font") {
+                    let mut opts: Vec<(String, String)> = vec![("".into(), "Auto (Nerd Font)".into())];
+                    for f in crate::terminal::detect_nerd_fonts() {
+                        opts.push((f.clone(), f.clone()));
+                    }
+                    for fallback in ["Menlo", "SF Mono", "Courier New"] {
+                        opts.push((fallback.into(), fallback.into()));
+                    }
+                    let (resolved, is_nf) = crate::terminal::resolve_terminal_font(&prefs.terminal_font, &prefs.mono_font);
+                    content = content.child(setting_options_row(
+                        "Terminal: Font Family (Nerd Font)",
+                        &format!("Active: {} ({})", resolved, if is_nf { "Nerd Font icons enabled" } else { "standard monospace" }),
+                        fg, muted,
+                        opts.into_iter().map(|(val, lbl)| {
+                            let active = prefs.terminal_font == val;
+                            Button::new(SharedString::from(format!("stf-{lbl}")))
+                                .label(lbl)
+                                .with_size(ctrl_sz)
+                                .when(active, |b| b.primary())
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.store.update(cx, |st, _| { st.prefs.terminal_font = val.clone(); st.save_prefs(); });
+                                    cx.emit(WorkbenchActionEvent::PreferencesChanged);
+                                }))
+                        }),
+                    ));
+                }
             }
 
             // 5. Developer, Crash Reports & Telemetry

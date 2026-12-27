@@ -3,9 +3,12 @@
 //! columns, indexes, foreign keys, views, triggers, users & roles, DB properties),
 //! colorful Extensions list, Global Search, and dynamic extension views.
 
+use crate::api_client::ApiSidebarView;
 use crate::icons::{engine_badge, package_tint, resolve_icon};
 use crate::panels::{WorkbenchActionEvent, tab_title_with_icon};
-use crate::state::{InspectorPayload, WorkbenchStore, control_size, row_height_px};
+use crate::state::{InspectorPayload, WorkbenchStore, control_radius, control_size, parse_hex_color, row_height_px};
+use crate::terminal::TerminalSidebarView;
+use crate::workspace_store::{SqlScript, TAG_COLOR_PRESETS};
 use andclient_core::{PackageManifest, SessionState};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::dock::{Panel as BasePanel, PanelEvent};
@@ -27,6 +30,12 @@ pub struct PrimarySideBarPanel {
     ext_query: String,
     ext_filter: String,
     db_filter: String,
+    db_tab: &'static str, // "objects" | "scripts" | "tags"
+    db_tag_filter: Option<String>,
+    tag_name_in: Entity<InputState>,
+    tag_color_ix: usize,
+    terminal_sidebar: Entity<TerminalSidebarView>,
+    api_sidebar: Entity<ApiSidebarView>,
     _subs: Vec<Subscription>,
 }
 
@@ -34,7 +43,10 @@ impl PrimarySideBarPanel {
     pub fn new(store: Entity<WorkbenchStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search objects, commands, packages..."));
         let ext_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search Extensions in Marketplace"));
-        let db_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter connections & objects..."));
+        let db_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter connections, scripts & objects..."));
+        let tag_name_in = cx.new(|cx| InputState::new(window, cx).placeholder("New tag name"));
+        let terminal_sidebar = cx.new(|cx| TerminalSidebarView::new(store.clone(), window, cx));
+        let api_sidebar = cx.new(|cx| ApiSidebarView::new(store.clone(), window, cx));
         let _subs = vec![
             cx.subscribe_in(&search_input, window, |this, s, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -54,6 +66,12 @@ impl PrimarySideBarPanel {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&terminal_sidebar, |_, _, ev: &WorkbenchActionEvent, cx| {
+                cx.emit(ev.clone());
+            }),
+            cx.subscribe(&api_sidebar, |_, _, ev: &WorkbenchActionEvent, cx| {
+                cx.emit(ev.clone());
+            }),
         ];
         Self {
             focus_handle: cx.focus_handle(),
@@ -66,6 +84,12 @@ impl PrimarySideBarPanel {
             ext_query: String::new(),
             ext_filter: "all".to_string(),
             db_filter: String::new(),
+            db_tab: "objects",
+            db_tag_filter: None,
+            tag_name_in,
+            tag_color_ix: 0,
+            terminal_sidebar,
+            api_sidebar,
             _subs,
         }
     }
@@ -714,6 +738,16 @@ impl PrimarySideBarPanel {
                                     .child(div().size(px(7.)).rounded_full().bg(dot_color).flex_shrink_0())
                                     .child(div().px_1().py_0p5().rounded_sm().bg(tag_bg).text_xs().font_weight(FontWeight::BOLD).text_color(tag_fg).child(tag))
                                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg).truncate().flex_1().child(conn.name.clone()))
+                                    .children({
+                                        let st = self.store.read(cx);
+                                        let dots: Vec<Hsla> = st.workspaces.tags.conn_tags.get(&cid)
+                                            .into_iter()
+                                            .flat_map(|v| v.iter())
+                                            .filter_map(|tid| st.workspaces.find_tag(tid).and_then(|t| parse_hex_color(&t.color)))
+                                            .take(2)
+                                            .collect();
+                                        dots.into_iter().map(|c| div().size(px(6.)).rounded_full().bg(c))
+                                    })
                                     .child(
                                         div().px_1p5().py_0p5().rounded_sm()
                                             .bg(if active_n > 0 { Hsla::from(rgba(0x4ade8022)) } else if paused_n > 0 { Hsla::from(rgba(0xfbbf2422)) } else { Hsla::from(rgba(0x8d90a022)) })
@@ -1012,11 +1046,11 @@ impl PrimarySideBarPanel {
             }));
 
         let body: AnyElement = match view.kind.as_str() {
-            "connections" => self.render_db_tree(view.empty_message.clone(), cx),
+            "connections" => self.render_db_container(view.empty_message.clone(), cx),
             "mcp-tools" => {
                 let tools = andclient_mcp::tool_definitions();
                 let list = tools.as_array().cloned().unwrap_or_default();
-                v_flex().flex_1().p_2().gap_2()
+                v_flex().id("sb-mcp-scroll").flex_1().overflow_y_scroll().p_2().gap_2()
                     .child(div().text_xs().text_color(muted).child("JSON-RPC 2.0 stdio tools:"))
                     .children(list.into_iter().map(|t| {
                         let name = t["name"].as_str().unwrap_or("tool").to_string();
@@ -1028,14 +1062,8 @@ impl PrimarySideBarPanel {
                     .child(Button::new("sb-mcp-open").icon(LucideIcon::Braces).label("Open MCP Inspector").primary().small().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenMcpTab))))
                     .into_any_element()
             }
-            "api-collections" => v_flex().flex_1().p_3().gap_2()
-                .child(div().text_xs().text_color(muted).child(view.empty_message.clone()))
-                .child(Button::new("sb-api-open").icon(LucideIcon::Globe).label("New HTTP Request").primary().small().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenApiClient))))
-                .into_any_element(),
-            "terminals" => v_flex().flex_1().p_3().gap_2()
-                .child(div().text_xs().text_color(muted).child("Launch an interactive host shell session inside the workbench."))
-                .child(Button::new("sb-term-open").icon(LucideIcon::SquareTerminal).label("New Terminal Session").primary().small().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTerminal))))
-                .into_any_element(),
+            "api-collections" => self.api_sidebar.clone().into_any_element(),
+            "terminals" => self.terminal_sidebar.clone().into_any_element(),
             _ => v_flex().flex_1().p_3().gap_2()
                 .child(div().text_xs().text_color(muted).child(view.empty_message.clone()))
                 .when_some(owner_pkg.clone(), |el, pkg| {
@@ -1092,6 +1120,161 @@ impl PrimarySideBarPanel {
                         )
                     }),
             )
+            .into_any_element()
+    }
+    fn render_db_container(&self, empty_msg: String, cx: &mut Context<Self>) -> AnyElement {
+        let ctrl_r = px(control_radius(self.store.read(cx).prefs.radius_px));
+        let inner: AnyElement = match self.db_tab {
+            "scripts" => self.render_sql_scripts(ctrl_r, cx),
+            "tags" => self.render_db_tags(ctrl_r, cx),
+            _ => self.render_db_tree(empty_msg, cx),
+        };
+        v_flex().flex_1().min_h_0()
+            .child(h_flex().px_2().pt_1().gap_1().children([("objects", "Objects"), ("scripts", "Scripts"), ("tags", "Tags")].into_iter().map(|(k, lbl)| {
+                let act = self.db_tab == k;
+                Button::new(SharedString::from(format!("db-sbt-{k}"))).label(lbl).xsmall().when(act, |b| b.primary()).when(!act, |b| b.ghost())
+                    .on_click(cx.listener(move |this, _, _, cx| { this.db_tab = k; cx.notify(); }))
+            })))
+            .child(inner)
+            .into_any_element()
+    }
+
+    fn render_sql_scripts(&self, ctrl_r: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let (scripts, tags, active_sid) = {
+            let st = self.store.read(cx);
+            (st.workspaces.sql.scripts.clone(), st.workspaces.tags.tags.clone(), st.workspaces.active_sql_script_id.clone())
+        };
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+        let sel_bg = cx.theme().list_active;
+        let ring = cx.theme().ring;
+        let tf = self.db_tag_filter.clone();
+        let filtered: Vec<_> = scripts.into_iter().filter(|s| tf.as_ref().is_none_or(|tid| s.tags.contains(tid))).collect();
+
+        v_flex().id("db-scripts-scroll").flex_1().overflow_y_scroll().p_2().gap_1p5()
+            .child(h_flex().justify_between().items_center()
+                .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("SAVED SQL SCRIPTS"))
+                .child(Button::new("dbs-new-sql").icon(LucideIcon::Plus).label("New").primary().xsmall().on_click(cx.listener(|this, _, _, cx| {
+                    let id = format!("sql-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+                    let new_sc = SqlScript {
+                        id: id.clone(),
+                        name: "New Query".into(),
+                        folder: "Saved".into(),
+                        conn_id: this.store.read(cx).active_connection_id.clone(),
+                        sql: "SELECT 1;\n".into(),
+                        tags: this.db_tag_filter.clone().into_iter().collect(),
+                        updated_at: chrono::Local::now().format("%Y-%m-%d %H:%M").to_string(),
+                    };
+                    this.store.update(cx, |st, _| {
+                        st.workspaces.sql.scripts.insert(0, new_sc);
+                        st.workspaces.active_sql_script_id = Some(id.clone());
+                        st.workspaces.save_sql();
+                    });
+                    cx.emit(WorkbenchActionEvent::OpenSqlScript(id));
+                    cx.notify();
+                }))))
+            .child(h_flex().gap_1().flex_wrap()
+                .child(Button::new("dbs-tf-all").label("All").xsmall().when(tf.is_none(), |b| b.primary()).when(tf.is_some(), |b| b.ghost()).on_click(cx.listener(|this, _, _, cx| { this.db_tag_filter = None; cx.notify(); })))
+                .children(tags.iter().take(6).map(|t| {
+                    let tid = t.id.clone();
+                    let active = tf.as_deref() == Some(tid.as_str());
+                    let c = parse_hex_color(&t.color).unwrap_or(muted);
+                    div().id(SharedString::from(format!("dbs-tf-{tid}"))).px_1p5().py_0p5().rounded(ctrl_r).cursor_pointer()
+                        .bg(c.opacity(if active { 0.34 } else { 0.14 })).border_1().border_color(c.opacity(if active { 0.9 } else { 0.35 }))
+                        .text_xs().text_color(c)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.db_tag_filter = if active { None } else { Some(tid.clone()) };
+                            cx.notify();
+                        }))
+                        .child(t.name.clone())
+                })))
+            .children(filtered.into_iter().map(|sc| {
+                let sid = sc.id.clone();
+                let sid_del = sc.id.clone();
+                let is_act = active_sid.as_deref() == Some(sid.as_str());
+                let dots: Vec<Hsla> = sc.tags.iter().filter_map(|tid| tags.iter().find(|t| &t.id == tid).and_then(|t| parse_hex_color(&t.color))).collect();
+                h_flex().id(SharedString::from(format!("dbs-sc-{sid}"))).px_2().py_1p5().gap_1p5().rounded(ctrl_r).bg(cx.theme().background)
+                    .border_1().border_color(if is_act { ring } else { border.opacity(0.45) }).when(is_act, |e| e.bg(sel_bg))
+                    .items_center().cursor_pointer().hover(|s| s.border_color(ring))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.store.update(cx, |st, _| st.workspaces.active_sql_script_id = Some(sid.clone()));
+                        cx.emit(WorkbenchActionEvent::OpenSqlScript(sid.clone()));
+                        cx.notify();
+                    }))
+                    .child(Icon::new(LucideIcon::FileCode).small().text_color(Hsla::from(rgba(0x60a5faff))))
+                    .child(v_flex().flex_1().min_w_0()
+                        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(fg).truncate().child(sc.name))
+                        .child(div().text_xs().text_color(muted).truncate().child(if sc.updated_at.is_empty() { sc.folder } else { sc.updated_at })))
+                    .children(dots.into_iter().take(2).map(|c| div().size(px(6.)).rounded_full().bg(c)))
+                    .child(div().on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(
+                        Button::new(SharedString::from(format!("dbs-del-{}", sc.id))).icon(LucideIcon::Trash).ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                            this.store.update(cx, |st, _| {
+                                st.workspaces.sql.scripts.retain(|x| x.id != sid_del);
+                                st.workspaces.save_sql();
+                            });
+                            cx.notify();
+                        })),
+                    ))
+            }))
+            .into_any_element()
+    }
+
+    fn render_db_tags(&self, ctrl_r: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        let (tags, active_cid, conn_tags): (_, _, Vec<String>) = {
+            let st = self.store.read(cx);
+            let cid = st.active_connection_id.clone();
+            let ctags = cid.as_ref().and_then(|id| st.workspaces.tags.conn_tags.get(id)).cloned().unwrap_or_default();
+            (st.workspaces.tags.tags.iter().map(|t| (t.clone(), st.workspaces.tag_usage_count(&t.id))).collect::<Vec<_>>(), cid, ctags)
+        };
+        let fg = cx.theme().foreground;
+        let muted = cx.theme().muted_foreground;
+        let border = cx.theme().border;
+
+        v_flex().id("db-tags-scroll").flex_1().overflow_y_scroll().p_2().gap_2()
+            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("TAGS"))
+            .child(v_flex().gap_1p5()
+                .child(h_flex().gap_1()
+                    .child(div().flex_1().px_1p5().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.tag_name_in).appearance(false).focus_bordered(false).xsmall()))
+                    .child(Button::new("dbt-add").icon(LucideIcon::Plus).label("Add").primary().xsmall().on_click(cx.listener(|this, _, window, cx| {
+                        let name = this.tag_name_in.read(cx).value().trim().to_string();
+                        if !name.is_empty() {
+                            let color = TAG_COLOR_PRESETS[this.tag_color_ix % TAG_COLOR_PRESETS.len()].1.to_string();
+                            this.store.update(cx, |st, _| { st.workspaces.add_tag(name, color); });
+                            this.tag_name_in.update(cx, |i, cx| i.set_value("", window, cx));
+                            cx.notify();
+                        }
+                    }))))
+                .child(h_flex().gap_1p5().children(TAG_COLOR_PRESETS.iter().enumerate().map(|(ix, (lbl, hex))| {
+                    let c = parse_hex_color(hex).unwrap_or(muted);
+                    let sel = self.tag_color_ix == ix;
+                    div().id(SharedString::from(format!("dbt-tc-{lbl}"))).size(px(16.)).rounded_full().bg(c).cursor_pointer()
+                        .border(px(if sel { 2.0 } else { 1.0 })).border_color(if sel { fg } else { c.opacity(0.4) })
+                        .on_click(cx.listener(move |this, _, _, cx| { this.tag_color_ix = ix; cx.notify(); }))
+                }))))
+            .when_some(active_cid, |el, cid| {
+                el.child(div().pt_1().text_xs().text_color(muted).child("Click tag to assign/unassign on active connection:"))
+                    .children(tags.into_iter().map(|(t, count)| {
+                        let c = parse_hex_color(&t.color).unwrap_or(muted);
+                        let assigned = conn_tags.contains(&t.id);
+                        let tid_tog = t.id.clone();
+                        let tid_rm = t.id.clone();
+                        let cid_c = cid.clone();
+                        h_flex().px_2().py_1().gap_2().rounded(ctrl_r).bg(cx.theme().background).border_1().border_color(if assigned { c } else { border.opacity(0.45) }).items_center().justify_between()
+                            .child(h_flex().id(SharedString::from(format!("dbt-tg-{tid_tog}"))).gap_1p5().items_center().cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.store.update(cx, |st, _| st.workspaces.toggle_conn_tag(&cid_c, &tid_tog));
+                                    cx.notify();
+                                }))
+                                .child(div().size(px(8.)).rounded_full().bg(c))
+                                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(fg).child(format!("{} {}", if assigned { "✓" } else { "" }, t.name)))
+                                .child(div().text_xs().text_color(muted).child(format!("({count})"))))
+                            .child(Button::new(SharedString::from(format!("dbt-del-{}", t.id))).icon(LucideIcon::Trash).ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                                this.store.update(cx, |st, _| st.workspaces.delete_tag(&tid_rm));
+                                cx.notify();
+                            })))
+                    }))
+            })
             .into_any_element()
     }
 }
@@ -1164,7 +1347,7 @@ impl Render for PrimarySideBarPanel {
             .overflow_hidden()
             .child(
                 h_flex()
-                    .h(px(34.))
+                    .h(px(28.))
                     .px_3()
                     .gap_2()
                     .items_center()

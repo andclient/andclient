@@ -2,6 +2,7 @@
 //! live focus rings, hierarchical DB session controls, integrated terminal, and dynamic plugins.
 
 mod api_client;
+mod autocomplete;
 mod data_grid;
 mod detail_panels;
 mod dock_skin;
@@ -10,6 +11,7 @@ mod panels;
 mod sidebar;
 mod state;
 mod terminal;
+mod workspace_store;
 
 use andclient_core::{
     ActivityLocation, ConnProfile, DensityPreset, EngineKind, PackageManifest, ThemePalette,
@@ -68,7 +70,9 @@ struct WorkbenchShell {
     inspector_panel: Entity<InspectorPanel>,
     output_panel: Entity<OutputPanel>,
     problems_panel: Entity<ProblemsPanel>,
-    _terminal_panel: Entity<TerminalPanel>,
+    terminal_panels: Vec<(String, Entity<TerminalPanel>, PanelId)>,
+    api_client_panel: Option<Entity<ApiClientPanel>>,
+    sql_panel: Option<Entity<SqlConsolePanel>>,
     active_rail: String,
     open_tabs: BTreeMap<String, PanelId>,
     center_cycle_ix: usize,
@@ -157,9 +161,13 @@ impl WorkbenchShell {
         }
         center_tabs = center_tabs.panel_view(panel_handle(welcome.clone()), cx);
 
+        let terminal_handle = panel_handle(terminal_panel.clone());
+        let initial_term_pid = terminal_handle.panel_id(cx);
+        let initial_term_id = terminal_panel.read(cx).session_id.clone();
+
         let left_layout = DockLayout::tabs().panel_view(panel_handle(sidebar_panel.clone()), cx);
         let mut bottom_layout = DockLayout::tabs()
-            .panel_view(panel_handle(terminal_panel.clone()), cx)
+            .panel_view(terminal_handle, cx)
             .panel_view(panel_handle(output_panel.clone()), cx)
             .panel_view(panel_handle(problems_panel.clone()), cx);
         if mcp_enabled {
@@ -203,8 +211,8 @@ impl WorkbenchShell {
         subs.push(cx.subscribe_in(&sidebar_panel, window, Self::on_panel_event));
         subs.push(cx.subscribe_in(&welcome, window, Self::on_panel_event));
         subs.push(cx.subscribe_in(&terminal_panel, window, Self::on_panel_event));
-        if let Some(sql) = sql_console {
-            subs.push(cx.subscribe_in(&sql, window, Self::on_panel_event));
+        if let Some(ref sql) = sql_console {
+            subs.push(cx.subscribe_in(sql, window, Self::on_panel_event));
         }
         if let Some(tbl) = first_table_panel {
             subs.push(cx.subscribe_in(&tbl, window, Self::on_panel_event));
@@ -239,7 +247,9 @@ impl WorkbenchShell {
             inspector_panel,
             output_panel,
             problems_panel,
-            _terminal_panel: terminal_panel,
+            terminal_panels: vec![(initial_term_id, terminal_panel, initial_term_pid)],
+            api_client_panel: None,
+            sql_panel: sql_console,
             active_rail: initial_rail,
             open_tabs: BTreeMap::new(),
             center_cycle_ix: 0,
@@ -346,21 +356,74 @@ impl WorkbenchShell {
     }
 
     fn open_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_terminal_with_shell(None, window, cx);
+    }
+
+    fn open_terminal_with_shell(&mut self, shell: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popovers();
         let bottom_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom);
         if !bottom_open {
             self.dock_area.update(cx, |dock, cx| dock.toggle_dock(DockPlacement::Bottom, window, cx));
         }
-        // Spawn a fresh interactive terminal tab inside bottom dock with its proper title & icon
-        let term = cx.new(|cx| TerminalPanel::new(self.store.clone(), window, cx));
+        let term = cx.new(|cx| TerminalPanel::new_with_shell(self.store.clone(), shell, None, window, cx));
+        let sid = term.read(cx).session_id.clone();
         self._subs.push(cx.subscribe_in(&term, window, Self::on_panel_event));
-        let handle = panel_handle(term);
+        let handle = panel_handle(term.clone());
+        let pid = handle.panel_id(cx);
+        self.terminal_panels.push((sid, term, pid));
         self.dock_area.update(cx, |dock, cx| {
             dock.add_panel_view(handle, DockPlacement::Bottom, None, window, cx);
         });
         self.store.update(cx, |st, _| st.focused_pane = "bottom".into());
+        self.sidebar_panel.update(cx, |_, cx| cx.notify());
         self.toast_msg = "Opened Terminal session".into();
         cx.notify();
+    }
+
+    fn focus_terminal_by_id(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let bottom_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom);
+        if !bottom_open {
+            self.dock_area.update(cx, |dock, cx| dock.toggle_dock(DockPlacement::Bottom, window, cx));
+        }
+        if let Some((_, term, pid)) = self.terminal_panels.iter().find(|(sid, _, _)| sid == id).cloned() {
+            self.dock_area.update(cx, |dock, cx| dock.select_panel(pid, window, cx));
+            term.update(cx, |t, cx| t.focus_pty(window, cx));
+            self.store.update(cx, |st, _| {
+                st.workspaces.active_terminal_id = Some(id.to_string());
+                st.focused_pane = "bottom".into();
+            });
+            self.sidebar_panel.update(cx, |_, cx| cx.notify());
+            cx.notify();
+        }
+    }
+
+    fn close_terminal_by_id(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(pos) = self.terminal_panels.iter().position(|(sid, _, _)| sid == id) {
+            let (_, term, _) = self.terminal_panels.remove(pos);
+            self.dock_area.update(cx, |dock, cx| dock.remove_panel(term, window, cx));
+        }
+        self.store.update(cx, |st, _| {
+            st.workspaces.terminal_sessions.retain(|s| s.id != id);
+            if st.workspaces.active_terminal_id.as_deref() == Some(id) {
+                st.workspaces.active_terminal_id = st.workspaces.terminal_sessions.last().map(|s| s.id.clone());
+            }
+        });
+        self.sidebar_panel.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    fn run_terminal_snippet(&mut self, cmd: String, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.store.read(cx).workspaces.active_terminal_id.clone();
+        if let Some((_, term, _)) = active.as_deref().and_then(|id| self.terminal_panels.iter().find(|(sid, _, _)| sid == id)).or_else(|| self.terminal_panels.last()).cloned() {
+            let sid = term.read(cx).session_id.clone();
+            self.focus_terminal_by_id(&sid, window, cx);
+            term.read(cx).send_command(&cmd);
+        } else {
+            self.open_terminal_with_shell(None, window, cx);
+            if let Some((_, term, _)) = self.terminal_panels.last() {
+                term.read(cx).send_command(&cmd);
+            }
+        }
     }
 
     fn on_panel_event<T: 'static>(
@@ -374,9 +437,43 @@ impl WorkbenchShell {
             WorkbenchActionEvent::OpenTable { conn_id, schema, table } => self.open_table_tab(conn_id, schema, table, window, cx),
             WorkbenchActionEvent::OpenSqlConsole => self.open_sql_tab(window, cx),
             WorkbenchActionEvent::OpenNewConnection { initial_driver_id } => self.open_new_conn_modal(initial_driver_id, cx),
-            WorkbenchActionEvent::OpenApiClient => self.open_api_tab(window, cx),
+            WorkbenchActionEvent::OpenApiRequest(req_id) => {
+                self.open_api_tab(window, cx);
+                if let Some(ref p) = self.api_client_panel {
+                    p.update(cx, |api, cx| api.load_request_by_id(&req_id, window, cx));
+                }
+            }
+            WorkbenchActionEvent::ApiWorkspaceChanged => {
+                if let Some(ref p) = self.api_client_panel {
+                    p.update(cx, |api, cx| api.sync_from_store(cx));
+                }
+                self.sidebar_panel.update(cx, |_, cx| cx.notify());
+            }
             WorkbenchActionEvent::OpenMcpTab => self.open_mcp_tab(window, cx),
             WorkbenchActionEvent::OpenTerminal => self.open_terminal_tab(window, cx),
+            WorkbenchActionEvent::NewTerminal { shell } => self.open_terminal_with_shell(shell, window, cx),
+            WorkbenchActionEvent::FocusTerminal(id) => self.focus_terminal_by_id(&id, window, cx),
+            WorkbenchActionEvent::CloseTerminal(id) => self.close_terminal_by_id(&id, window, cx),
+            WorkbenchActionEvent::RunTerminalSnippet(cmd) => self.run_terminal_snippet(cmd, window, cx),
+            WorkbenchActionEvent::OpenSqlScript(sid) => {
+                if let Some(sql) = self.sql_panel.clone() {
+                    if !self.focus_existing_center_tab("sql-console", window, cx) {
+                        let h = panel_handle(sql.clone());
+                        let pid = h.panel_id(cx);
+                        self.open_tabs.insert("sql-console".into(), pid);
+                        self.dock_area.update(cx, |dock, cx| dock.add_panel_view(h, DockPlacement::Center, None, window, cx));
+                    }
+                    sql.update(cx, |s, cx| s.load_script(&sid, window, cx));
+                } else {
+                    self.open_sql_tab(window, cx);
+                    if let Some(sql) = self.sql_panel.clone() {
+                        sql.update(cx, |s, cx| s.load_script(&sid, window, cx));
+                    }
+                }
+            }
+            WorkbenchActionEvent::SqlScriptsChanged => {
+                self.sidebar_panel.update(cx, |_, cx| cx.notify());
+            }
             WorkbenchActionEvent::OpenCustomizeLayout => { self.close_popovers(); self.customize_open = true; cx.notify(); }
             WorkbenchActionEvent::OpenPackageDetail(manifest) => self.open_package_detail_tab(manifest, false, window, cx),
             WorkbenchActionEvent::OpenExtensionWorkbench(manifest) => {
@@ -613,7 +710,10 @@ impl WorkbenchShell {
     fn open_sql_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = cx.new(|cx| SqlConsolePanel::new(self.store.clone(), window, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
-        let handle = panel_handle(panel);
+        let handle = panel_handle(panel.clone());
+        let pid = handle.panel_id(cx);
+        self.sql_panel = Some(panel);
+        self.open_tabs.insert("sql-console".into(), pid);
         self.dock_area.update(cx, |dock, cx| dock.add_panel_view(handle, DockPlacement::Center, None, window, cx));
         self.store.update(cx, |st, _| st.focused_pane = "center".into());
         cx.notify();
@@ -623,8 +723,9 @@ impl WorkbenchShell {
         if self.focus_existing_center_tab("api-client", window, cx) { return; }
         let panel = cx.new(|cx| ApiClientPanel::new(self.store.clone(), window, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
-        let handle = panel_handle(panel);
+        let handle = panel_handle(panel.clone());
         let pid = handle.panel_id(cx);
+        self.api_client_panel = Some(panel);
         self.open_tabs.insert("api-client".into(), pid);
         self.dock_area.update(cx, |dock, cx| dock.add_panel_view(handle, DockPlacement::Center, None, window, cx));
         self.store.update(cx, |st, _| st.focused_pane = "center".into());
