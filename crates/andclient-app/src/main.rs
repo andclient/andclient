@@ -1,4 +1,5 @@
-//! andclient — extensible native cross-platform workbench shell.
+//! andclient — extensible native workbench with floating rounded cards, curved volcano tabs,
+//! live focus rings, hierarchical DB session controls, integrated terminal, and dynamic plugins.
 
 mod detail_panels;
 mod icons;
@@ -6,36 +7,41 @@ mod panels;
 mod sidebar;
 mod state;
 mod table_view;
+mod terminal;
 
 use andclient_core::{
-    ActivityLocation, ConnProfile, EngineKind, PackageManifest, ThemePalette, process_rss_mb,
+    ActivityLocation, ConnProfile, DensityPreset, EngineKind, PackageManifest, ThemePalette,
+    process_rss_mb,
 };
 use detail_panels::{ExtensionWorkbenchPanel, PackageDetailPanel, SettingsPanel};
 use gpui_kit::assets::{AllAssets, IconName as LucideIcon};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
-    ClosePanel, DockArea, DockLayout, DockPlacement, DockSkin, ToggleZoom, panel_handle,
+    ClosePanel, DockArea, DockLayout, DockPlacement, DockSkin, PanelStyle, ToggleZoom, panel_handle,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::switch::Switch;
+use gpui_kit::component::tab::TabVariant;
 use gpui_kit::component::{ActiveTheme as _, Icon, Root, Sizable as _, Theme, ThemeMode, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use icons::resolve_icon;
+use icons::{engine_badge, resolve_icon};
 use panels::{
     ApiClientPanel, InspectorPanel, McpPanel, OutputPanel, ProblemsPanel, SqlConsolePanel,
     TableBrowserPanel, WelcomePanel, WorkbenchActionEvent,
 };
 use sidebar::PrimarySideBarPanel;
-use state::{DependencyDenial, InstallOutcome, WorkbenchStore, parse_hex_color};
+use state::{DependencyDenial, InstallOutcome, WorkbenchStore, apply_cobalt_volcano_theme, parse_hex_color};
 use std::rc::Rc;
+use terminal::TerminalPanel;
 
 actions!(
     andclient,
     [
         OpenPalette,
         OpenNewConnection,
+        OpenNewTerminal,
         ToggleLeftDock,
         ToggleBottomDock,
         ToggleRightDock,
@@ -47,21 +53,24 @@ actions!(
 struct WorkbenchShell {
     store: Entity<WorkbenchStore>,
     dock_area: Entity<DockArea>,
-    _skin: Rc<DockSkin>,
+    skin: Rc<DockSkin>,
     sidebar_panel: Entity<PrimarySideBarPanel>,
     inspector_panel: Entity<InspectorPanel>,
     output_panel: Entity<OutputPanel>,
     problems_panel: Entity<ProblemsPanel>,
+    _terminal_panel: Entity<TerminalPanel>,
     active_rail: String,
-    // Command Palette overlay
+    // Overlays / Popovers
     palette_open: bool,
     palette_input: Entity<InputState>,
     palette_query: String,
-    // Dependency denial dialog (strict Extension -> Driver enforcement)
+    customize_open: bool,
+    menu_open: bool,
+    gear_open: bool,
+    // Dependency denial & uninstall dialogs
     dep_denial: Option<DependencyDenial>,
-    // Uninstall dependent warning
     uninstall_prompt: Option<(String, Vec<String>)>,
-    // Dynamic New Connection modal
+    // New Connection modal
     conn_modal_open: bool,
     conn_driver_id: String,
     conn_name_in: Entity<InputState>,
@@ -82,20 +91,27 @@ struct WorkbenchShell {
 impl WorkbenchShell {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = cx.new(|_| WorkbenchStore::load());
-        let initial_dark = store.read(cx).prefs.dark_mode;
-        let initial_radius = store.read(cx).prefs.radius_px;
-        let initial_palette = store.read(cx).active_theme_palette();
+        let (initial_dark, initial_radius, volcano, gapped, initial_palette) = {
+            let st = store.read(cx);
+            (st.prefs.dark_mode, st.prefs.radius_px, st.prefs.volcano_tabs, st.prefs.gapped_mode, st.active_theme_palette())
+        };
         Theme::change(if initial_dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
-        Theme::global_mut(cx).radius = px(initial_radius);
+        apply_cobalt_volcano_theme(initial_dark, initial_radius, cx);
         if let Some(pal) = initial_palette {
             Self::apply_palette_tokens(&pal, cx);
         }
 
-        let (dock_area, skin) = DockSkin::dock_area("andclient-workbench-v2", Some(2), window, cx);
+        let (dock_area, skin) = DockSkin::dock_area("andclient-workbench-v3", Some(3), window, cx);
+        skin.set_tab_variant(if volcano { TabVariant::Folder } else { TabVariant::Tab }, cx);
+        skin.set_panel_style(PanelStyle::TabBar, cx);
+        skin.set_close_button_visible(true, cx);
+        skin.set_split_divider_line_visible(!gapped, cx);
+
         let sidebar_panel = cx.new(|cx| PrimarySideBarPanel::new(store.clone(), window, cx));
         let inspector_panel = cx.new(|cx| InspectorPanel::new(store.clone(), window, cx));
         let output_panel = cx.new(|cx| OutputPanel::new(store.clone(), window, cx));
         let problems_panel = cx.new(|cx| ProblemsPanel::new(store.clone(), window, cx));
+        let terminal_panel = cx.new(|cx| TerminalPanel::new(store.clone(), window, cx));
         let mcp_enabled = store.read(cx).registry.is_enabled("ext-mcp-tools");
         let db_enabled = store.read(cx).registry.is_enabled("ext-dbclient");
         let sqlite_enabled = store.read(cx).registry.is_enabled("driver-sqlite");
@@ -111,14 +127,10 @@ impl WorkbenchShell {
             let st = store.read(cx);
             st.active_connection_id.clone().and_then(|cid| {
                 st.tables_cache.get(&cid).and_then(|tables| {
-                    tables.iter().find(|t| t.name == "orders").or_else(|| tables.first()).map(|t| {
-                        (cid, t.schema.clone(), t.name.clone())
-                    })
+                    tables.iter().find(|t| t.name == "orders").or_else(|| tables.first()).map(|t| (cid, t.schema.clone(), t.name.clone()))
                 })
             })
-            .map(|(cid, schema, name)| {
-                cx.new(|cx| TableBrowserPanel::new(store.clone(), cid, schema, name, window, cx))
-            })
+            .map(|(cid, schema, name)| cx.new(|cx| TableBrowserPanel::new(store.clone(), cid, schema, name, window, cx)))
         } else {
             None
         };
@@ -134,10 +146,11 @@ impl WorkbenchShell {
 
         let left_layout = DockLayout::tabs().panel_view(panel_handle(sidebar_panel.clone()), cx);
         let mut bottom_layout = DockLayout::tabs()
+            .panel_view(panel_handle(terminal_panel.clone()), cx)
             .panel_view(panel_handle(output_panel.clone()), cx)
             .panel_view(panel_handle(problems_panel.clone()), cx);
         if mcp_enabled {
-            let mcp_panel = cx.new(|cx| McpPanel::new(window, cx));
+            let mcp_panel = cx.new(|cx| McpPanel::new(store.clone(), "bottom", window, cx));
             bottom_layout = bottom_layout.panel_view(panel_handle(mcp_panel), cx);
         }
         let right_layout = DockLayout::tabs().panel_view(panel_handle(inspector_panel.clone()), cx);
@@ -146,17 +159,17 @@ impl WorkbenchShell {
             dock.set_bottom_dock_spans_sides(false, cx);
             dock.set_center(center_tabs, window, cx);
             dock.set_dock(DockPlacement::Left, left_layout, window, cx);
-            dock.set_dock_size(DockPlacement::Left, px(274.), window, cx);
+            dock.set_dock_size(DockPlacement::Left, px(292.), window, cx);
             dock.set_dock(DockPlacement::Bottom, bottom_layout, window, cx);
-            dock.set_dock_size(DockPlacement::Bottom, px(165.), window, cx);
+            dock.set_dock_size(DockPlacement::Bottom, px(185.), window, cx);
             dock.set_dock(DockPlacement::Right, right_layout, window, cx);
-            dock.set_dock_size(DockPlacement::Right, px(288.), window, cx);
+            dock.set_dock_size(DockPlacement::Right, px(285.), window, cx);
             for pl in [DockPlacement::Left, DockPlacement::Bottom, DockPlacement::Right] {
                 dock.set_dock_collapsible(pl, true, window, cx);
             }
         });
 
-        let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder("Type a command or action..."));
+        let palette_input = cx.new(|cx| InputState::new(window, cx).placeholder("Type a command, action, or extension..."));
         let conn_name_in = cx.new(|cx| InputState::new(window, cx).placeholder("Workspace Connection"));
         let conn_host_in = cx.new(|cx| InputState::new(window, cx).default_value("127.0.0.1"));
         let conn_port_in = cx.new(|cx| InputState::new(window, cx).default_value("5432"));
@@ -175,6 +188,7 @@ impl WorkbenchShell {
         }));
         subs.push(cx.subscribe_in(&sidebar_panel, window, Self::on_panel_event));
         subs.push(cx.subscribe_in(&welcome, window, Self::on_panel_event));
+        subs.push(cx.subscribe_in(&terminal_panel, window, Self::on_panel_event));
         if let Some(sql) = sql_console {
             subs.push(cx.subscribe_in(&sql, window, Self::on_panel_event));
         }
@@ -182,21 +196,19 @@ impl WorkbenchShell {
             subs.push(cx.subscribe_in(&tbl, window, Self::on_panel_event));
         }
 
-        // Background non-blocking marketplace catalog sync on startup
+        // Non-blocking startup marketplace catalog sync
         let market_url = store.read(cx).prefs.marketplace_url.clone();
         let store_weak = store.downgrade();
         cx.spawn(async move |_, cx| {
-            let fetched = std::thread::spawn(move || {
-                andclient_drivers::fetch_marketplace_manifests(&market_url)
-            })
-            .join()
-            .unwrap_or_else(|_| Err(andclient_core::CoreError::Connection("sync thread failed".into())));
+            let fetched = std::thread::spawn(move || andclient_drivers::fetch_marketplace_manifests(&market_url))
+                .join()
+                .unwrap_or_else(|_| Err(andclient_core::CoreError::Connection("sync failed".into())));
             if let Ok(items) = fetched {
                 let count = items.len();
                 let _ = store_weak.update(cx, |st, cx| {
                     st.marketplace_catalog = items;
-                    st.marketplace_status = format!("Synced {count} packages from marketplace");
-                    st.push_log(format!("Background sync loaded {count} manifests"));
+                    st.marketplace_status = format!("Synced {count} packages");
+                    st.push_log(format!("Synced {count} marketplace manifests"));
                     cx.notify();
                 });
             }
@@ -209,15 +221,19 @@ impl WorkbenchShell {
         Self {
             store,
             dock_area,
-            _skin: skin,
+            skin,
             sidebar_panel,
             inspector_panel,
             output_panel,
             problems_panel,
+            _terminal_panel: terminal_panel,
             active_rail: initial_rail,
             palette_open: false,
             palette_input,
             palette_query: String::new(),
+            customize_open: false,
+            menu_open: false,
+            gear_open: false,
             dep_denial: None,
             uninstall_prompt: None,
             conn_modal_open: false,
@@ -240,18 +256,42 @@ impl WorkbenchShell {
 
     fn apply_palette_tokens(pal: &ThemePalette, cx: &mut App) {
         let colors = &mut Theme::global_mut(cx).colors;
-        if let Some(c) = parse_hex_color(&pal.background) { colors.background = c; }
-        if let Some(c) = parse_hex_color(&pal.surface) { colors.secondary = c; colors.popover = c; }
+        if let Some(c) = parse_hex_color(&pal.background) { colors.background = c; colors.title_bar = c; colors.status_bar = c; colors.tab_bar = c; }
+        if let Some(c) = parse_hex_color(&pal.surface) { colors.secondary = c; colors.popover = c; colors.tab_active = c; colors.table = c; }
         if let Some(c) = parse_hex_color(&pal.sidebar) { colors.sidebar = c; }
-        if let Some(c) = parse_hex_color(&pal.border) { colors.border = c; }
-        if let Some(c) = parse_hex_color(&pal.primary) { colors.primary = c; }
-        if let Some(c) = parse_hex_color(&pal.foreground) { colors.foreground = c; }
+        if let Some(c) = parse_hex_color(&pal.border) { colors.border = c; colors.title_bar_border = c; colors.status_bar_border = c; }
+        if let Some(c) = parse_hex_color(&pal.primary) {
+            colors.primary = c; colors.button_primary = c; colors.ring = c;
+            colors.list_active = c.opacity(0.22); colors.table_active = c.opacity(0.28);
+        }
+        if let Some(c) = parse_hex_color(&pal.foreground) { colors.foreground = c; colors.tab_active_foreground = c; }
         if let Some(c) = parse_hex_color(&pal.muted_foreground) { colors.muted_foreground = c; }
-        if let Some(c) = parse_hex_color(&pal.accent) { colors.accent = c; colors.list_active = c.opacity(0.22); }
+        if let Some(c) = parse_hex_color(&pal.accent) { colors.accent = c; }
         if let Some(c) = parse_hex_color(&pal.success) { colors.success = c; }
         if let Some(c) = parse_hex_color(&pal.warning) { colors.warning = c; }
         if let Some(c) = parse_hex_color(&pal.danger) { colors.danger = c; }
         if let Some(c) = parse_hex_color(&pal.info) { colors.info = c; }
+    }
+
+    fn sync_visual_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (dark, radius, volcano, gapped, pal) = {
+            let st = self.store.read(cx);
+            (st.prefs.dark_mode, st.prefs.radius_px, st.prefs.volcano_tabs, st.prefs.gapped_mode, st.active_theme_palette())
+        };
+        Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
+        apply_cobalt_volcano_theme(dark, radius, cx);
+        if let Some(p) = pal {
+            Self::apply_palette_tokens(&p, cx);
+        }
+        self.skin.set_tab_variant(if volcano { TabVariant::Folder } else { TabVariant::Tab }, cx);
+        self.skin.set_split_divider_line_visible(!gapped, cx);
+        cx.refresh_windows();
+    }
+
+    fn close_popovers(&mut self) {
+        self.menu_open = false;
+        self.gear_open = false;
+        self.customize_open = false;
     }
 
     fn sync_logs_and_problems(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -260,6 +300,7 @@ impl WorkbenchShell {
     }
 
     fn click_activity_item(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_popovers();
         let is_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Left);
         if self.active_rail == id && is_open {
             self.dock_area.update(cx, |dock, cx| dock.toggle_dock(DockPlacement::Left, window, cx));
@@ -270,6 +311,7 @@ impl WorkbenchShell {
                 self.dock_area.update(cx, |dock, cx| dock.toggle_dock(DockPlacement::Left, window, cx));
             }
         }
+        self.store.update(cx, |st, _| st.focused_pane = "left".into());
         cx.notify();
     }
 
@@ -280,6 +322,23 @@ impl WorkbenchShell {
         if !is_open {
             self.dock_area.update(cx, |dock, cx| dock.toggle_dock(DockPlacement::Left, window, cx));
         }
+        cx.notify();
+    }
+
+    fn open_terminal_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_popovers();
+        let bottom_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom);
+        if !bottom_open {
+            self.dock_area.update(cx, |dock, cx| dock.toggle_dock(DockPlacement::Bottom, window, cx));
+        }
+        // Spawn a fresh interactive terminal tab inside center or focus bottom terminal
+        let term = cx.new(|cx| TerminalPanel::new(self.store.clone(), window, cx));
+        self._subs.push(cx.subscribe_in(&term, window, Self::on_panel_event));
+        self.dock_area.update(cx, |dock, cx| {
+            dock.add_panel(term, DockPlacement::Bottom, None, window, cx);
+        });
+        self.store.update(cx, |st, _| st.focused_pane = "bottom".into());
+        self.toast_msg = "Opened Terminal session".into();
         cx.notify();
     }
 
@@ -296,8 +355,16 @@ impl WorkbenchShell {
             WorkbenchActionEvent::OpenNewConnection { initial_driver_id } => self.open_new_conn_modal(initial_driver_id, cx),
             WorkbenchActionEvent::OpenApiClient => self.open_api_tab(window, cx),
             WorkbenchActionEvent::OpenMcpTab => self.open_mcp_tab(window, cx),
+            WorkbenchActionEvent::OpenTerminal => self.open_terminal_tab(window, cx),
+            WorkbenchActionEvent::OpenCustomizeLayout => { self.close_popovers(); self.customize_open = true; cx.notify(); }
             WorkbenchActionEvent::OpenPackageDetail(manifest) => self.open_package_detail_tab(manifest, false, window, cx),
-            WorkbenchActionEvent::OpenExtensionWorkbench(manifest) => self.open_ext_workbench_tab(manifest, window, cx),
+            WorkbenchActionEvent::OpenExtensionWorkbench(manifest) => {
+                if manifest.id == "ext-terminal" || manifest.id == "driver-pty-shell" {
+                    self.open_terminal_tab(window, cx);
+                } else {
+                    self.open_ext_workbench_tab(manifest, window, cx);
+                }
+            }
             WorkbenchActionEvent::OpenSettings { section } => self.open_settings_tab(section, window, cx),
             WorkbenchActionEvent::OpenSidebar(id) => self.open_sidebar_container(id, window, cx),
             WorkbenchActionEvent::InstallPackage(manifest) => self.handle_install(manifest, window, cx),
@@ -308,10 +375,7 @@ impl WorkbenchShell {
             WorkbenchActionEvent::CreateSampleSqlite => self.handle_sample_sqlite(window, cx),
             WorkbenchActionEvent::RefreshMarketplace => {
                 let res = self.store.update(cx, |st, cx| { let r = st.refresh_marketplace(); cx.notify(); r });
-                self.toast_msg = match res {
-                    Ok(n) => format!("Synced {n} marketplace packages"),
-                    Err(e) => e,
-                };
+                self.toast_msg = match res { Ok(n) => format!("Synced {n} packages"), Err(e) => e };
                 self.sync_logs_and_problems(window, cx);
                 cx.notify();
             }
@@ -319,20 +383,8 @@ impl WorkbenchShell {
                 self.inspector_panel.update(cx, |ins, cx| ins.sync_from_store(window, cx));
             }
             WorkbenchActionEvent::LogsUpdated => self.sync_logs_and_problems(window, cx),
-            WorkbenchActionEvent::PreferencesChanged => {
-                let prefs = self.store.read(cx).prefs.clone();
-                let pal = self.store.read(cx).active_theme_palette();
-                Theme::change(if prefs.dark_mode { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
-                Theme::global_mut(cx).radius = px(prefs.radius_px);
-                if let Some(p) = pal {
-                    Self::apply_palette_tokens(&p, cx);
-                }
-                cx.refresh_windows();
-            }
-            WorkbenchActionEvent::StatusMessage(msg) => {
-                self.toast_msg = msg;
-                cx.notify();
-            }
+            WorkbenchActionEvent::PreferencesChanged => self.sync_visual_prefs(window, cx),
+            WorkbenchActionEvent::StatusMessage(msg) => { self.toast_msg = msg; cx.notify(); }
         }
     }
 
@@ -346,19 +398,16 @@ impl WorkbenchShell {
             st.push_log(format!("Applied theme '{}'", pal.name));
             cx.notify();
         });
-        Theme::change(mode, Some(window), cx);
+        self.sync_visual_prefs(window, cx);
+        // Apply directly so even previewing an uninstalled marketplace theme takes effect immediately.
         Self::apply_palette_tokens(&pal, cx);
+        cx.refresh_windows();
         self.toast_msg = format!("Applied theme: {}", pal.name);
         self.sync_logs_and_problems(window, cx);
-        cx.refresh_windows();
     }
 
     fn handle_install(&mut self, manifest: PackageManifest, window: &mut Window, cx: &mut Context<Self>) {
-        let outcome = self.store.update(cx, |st, cx| {
-            let out = st.install_manifest(manifest);
-            cx.notify();
-            out
-        });
+        let outcome = self.store.update(cx, |st, cx| { let out = st.install_manifest(manifest); cx.notify(); out });
         match outcome {
             InstallOutcome::Installed(installed) => {
                 self.toast_msg = format!("Installed {} v{}", installed.manifest.name, installed.manifest.version);
@@ -390,9 +439,7 @@ impl WorkbenchShell {
     fn handle_uninstall(&mut self, id: String, cascade: bool, window: &mut Window, cx: &mut Context<Self>) {
         let res = self.store.update(cx, |st, cx| {
             let r = st.registry.uninstall(&id, cascade);
-            if let Ok(ref removed) = r {
-                st.push_log(format!("Uninstalled: {}", removed.join(", ")));
-            }
+            if let Ok(ref removed) = r { st.push_log(format!("Uninstalled: {}", removed.join(", "))); }
             cx.notify();
             r
         });
@@ -402,12 +449,8 @@ impl WorkbenchShell {
                 self.toast_msg = format!("Uninstalled {}", removed.join(", "));
                 self.open_sidebar_container("extensions".to_string(), window, cx);
             }
-            Err(andclient_core::InstallError::HasDependents(ext_id, deps)) => {
-                self.uninstall_prompt = Some((ext_id, deps));
-            }
-            Err(e) => {
-                self.toast_msg = e.to_string();
-            }
+            Err(andclient_core::InstallError::HasDependents(ext_id, deps)) => self.uninstall_prompt = Some((ext_id, deps)),
+            Err(e) => self.toast_msg = e.to_string(),
         }
         self.sync_logs_and_problems(window, cx);
         cx.notify();
@@ -416,9 +459,7 @@ impl WorkbenchShell {
     fn handle_toggle_enabled(&mut self, id: String, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
         let res = self.store.update(cx, |st, cx| {
             let r = st.registry.set_enabled(&id, enabled);
-            if r.is_ok() {
-                st.push_log(format!("{} package '{}'", if enabled { "Enabled" } else { "Disabled" }, id));
-            }
+            if r.is_ok() { st.push_log(format!("{} package '{}'", if enabled { "Enabled" } else { "Disabled" }, id)); }
             cx.notify();
             r
         });
@@ -435,18 +476,17 @@ impl WorkbenchShell {
     }
 
     fn execute_command(&mut self, handler: &str, target: &str, owner_id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_popovers();
         match handler {
             "new-connection" => self.open_new_conn_modal(None, cx),
             "open-sql" => self.open_sql_tab(window, cx),
             "open-api" => self.open_api_tab(window, cx),
             "open-mcp" => self.open_mcp_tab(window, cx),
+            "open-terminal" => self.open_terminal_tab(window, cx),
             "create-sample-sqlite" => self.handle_sample_sqlite(window, cx),
             "refresh-schemas" => {
                 if let Some(cid) = self.store.read(cx).active_connection_id.clone() {
-                    let _ = self.store.update(cx, |st, cx| {
-                        let _ = st.refresh_tables(&cid);
-                        cx.notify();
-                    });
+                    let _ = self.store.update(cx, |st, cx| { let _ = st.refresh_tables(&cid); cx.notify(); });
                     self.sync_logs_and_problems(window, cx);
                 }
             }
@@ -457,6 +497,9 @@ impl WorkbenchShell {
                     self.open_package_detail_tab(m, false, window, cx);
                 }
             }
+            "open-workbench" if owner_id == "ext-terminal" || owner_id == "driver-pty-shell" => {
+                self.open_terminal_tab(window, cx);
+            }
             _ => {
                 if let Some(m) = self.store.read(cx).find_catalog_manifest(owner_id) {
                     self.open_ext_workbench_tab(m, window, cx);
@@ -466,11 +509,7 @@ impl WorkbenchShell {
     }
 
     fn handle_sample_sqlite(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let res = self.store.update(cx, |st, cx| {
-            let r = st.create_and_select_sample_sqlite();
-            cx.notify();
-            r
-        });
+        let res = self.store.update(cx, |st, cx| { let r = st.create_and_select_sample_sqlite(); cx.notify(); r });
         match res {
             Ok(p) => {
                 self.toast_msg = format!("Created {}", p.name);
@@ -483,19 +522,9 @@ impl WorkbenchShell {
     }
 
     fn open_new_conn_modal(&mut self, initial_driver_id: Option<String>, cx: &mut Context<Self>) {
-        let installed_db_drivers: Vec<_> = self
-            .store
-            .read(cx)
-            .registry
-            .installed_drivers_for_slot("database")
-            .into_iter()
-            .filter_map(|p| p.manifest.engine_kind().map(|_| p.manifest.id.clone()))
-            .collect();
-        if let Some(did) = initial_driver_id {
-            self.conn_driver_id = did;
-        } else if let Some(first) = installed_db_drivers.first() {
-            self.conn_driver_id = first.clone();
-        }
+        let installed: Vec<_> = self.store.read(cx).registry.installed_drivers_for_slot("database").into_iter().filter_map(|p| p.manifest.engine_kind().map(|_| p.manifest.id.clone())).collect();
+        if let Some(did) = initial_driver_id { self.conn_driver_id = did; }
+        else if let Some(first) = installed.first() { self.conn_driver_id = first.clone(); }
         self.conn_modal_open = true;
         self.conn_modal_msg.clear();
         cx.notify();
@@ -505,6 +534,7 @@ impl WorkbenchShell {
         let panel = cx.new(|cx| TableBrowserPanel::new(self.store.clone(), conn_id, schema, table.clone(), window, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
         self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
+        self.store.update(cx, |st, _| st.focused_pane = "center".into());
         self.toast_msg = format!("Opened {table}");
         cx.notify();
     }
@@ -513,6 +543,7 @@ impl WorkbenchShell {
         let panel = cx.new(|cx| SqlConsolePanel::new(self.store.clone(), window, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
         self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
+        self.store.update(cx, |st, _| st.focused_pane = "center".into());
         cx.notify();
     }
 
@@ -520,33 +551,38 @@ impl WorkbenchShell {
         let panel = cx.new(|cx| ApiClientPanel::new(self.store.clone(), window, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
         self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
+        self.store.update(cx, |st, _| st.focused_pane = "center".into());
         cx.notify();
     }
 
     fn open_mcp_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = cx.new(|cx| McpPanel::new(window, cx));
+        let panel = cx.new(|cx| McpPanel::new(self.store.clone(), "center", window, cx));
         self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
+        self.store.update(cx, |st, _| st.focused_pane = "center".into());
         cx.notify();
     }
 
     fn open_package_detail_tab(&mut self, manifest: PackageManifest, just_installed: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = cx.new(|cx| PackageDetailPanel::new(self.store.clone(), manifest.clone(), just_installed, window, cx));
+        let panel = cx.new(|cx| PackageDetailPanel::new(self.store.clone(), manifest, just_installed, window, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
         self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
+        self.store.update(cx, |st, _| st.focused_pane = "center".into());
         cx.notify();
     }
 
     fn open_ext_workbench_tab(&mut self, manifest: PackageManifest, window: &mut Window, cx: &mut Context<Self>) {
-        let panel = cx.new(|cx| ExtensionWorkbenchPanel::new(manifest, cx));
+        let panel = cx.new(|cx| ExtensionWorkbenchPanel::new(self.store.clone(), manifest, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
         self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
         cx.notify();
     }
 
     fn open_settings_tab(&mut self, section: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_popovers();
         let panel = cx.new(|cx| SettingsPanel::new(self.store.clone(), section, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
         self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
+        self.store.update(cx, |st, _| st.focused_pane = "center".into());
         cx.notify();
     }
 
@@ -556,25 +592,17 @@ impl WorkbenchShell {
     }
 
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dark = self.store.update(cx, |st, cx| {
+        self.close_popovers();
+        self.store.update(cx, |st, _| {
             st.prefs.dark_mode = !st.prefs.dark_mode;
             st.prefs.active_theme_id = None;
             st.save_prefs();
-            cx.notify();
-            st.prefs.dark_mode
         });
-        Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
-        cx.refresh_windows();
+        self.sync_visual_prefs(window, cx);
     }
 
     fn build_profile_from_modal(&self, cx: &App) -> ConnProfile {
-        let engine = self
-            .store
-            .read(cx)
-            .registry
-            .find(&self.conn_driver_id)
-            .and_then(|p| p.manifest.engine_kind())
-            .unwrap_or(EngineKind::Sqlite);
+        let engine = self.store.read(cx).registry.find(&self.conn_driver_id).and_then(|p| p.manifest.engine_kind()).unwrap_or(EngineKind::Sqlite);
         let name = self.conn_name_in.read(cx).value().trim().to_string();
         let display_name = if name.is_empty() { format!("{} Connection", engine.label()) } else { name };
         let port = self.conn_port_in.read(cx).value().trim().parse::<u16>().ok().or_else(|| engine.default_port());
@@ -599,20 +627,24 @@ impl WorkbenchShell {
         let dynamic_items = self.store.read(cx).registry.contributed_activities(ActivityLocation::Primary);
         let left_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Left);
         let border = cx.theme().border;
-        let bg = cx.theme().sidebar;
+        let bg = cx.theme().tab_bar;
         let accent = cx.theme().primary;
 
-        let mut rail_entries: Vec<(String, LucideIcon, String)> = vec![
-            ("explorer".to_string(), LucideIcon::FolderTree, "Explorer — Workspace & Active Packages".to_string()),
-            ("search".to_string(), LucideIcon::Search, "Search — Objects, Commands & Marketplace".to_string()),
-            ("extensions".to_string(), LucideIcon::Blocks, "Extensions — Install Extensions, Drivers & Themes".to_string()),
+        let mut rail_entries: Vec<(String, LucideIcon, String, Hsla)> = vec![
+            ("explorer".into(), LucideIcon::FolderTree, "Explorer — Workspace & Active Packages".into(), Hsla::from(rgba(0x60a5faff))),
+            ("search".into(), LucideIcon::Search, "Search — Objects, Commands & Marketplace".into(), Hsla::from(rgba(0xc084fcff))),
+            ("extensions".into(), LucideIcon::Blocks, "Extensions — Install Extensions, Drivers & Themes".into(), Hsla::from(rgba(0x34d399ff))),
         ];
         for entry in dynamic_items {
-            rail_entries.push((
-                entry.item.id,
-                resolve_icon(&entry.item.icon),
-                if entry.item.tooltip.is_empty() { entry.item.label } else { entry.item.tooltip },
-            ));
+            let color = match entry.item.id.as_str() {
+                "dbclient-explorer" => Hsla::from(rgba(0x60a5faff)),
+                "mcp-explorer" => Hsla::from(rgba(0xc084fcff)),
+                "api-client-explorer" => Hsla::from(rgba(0x34d399ff)),
+                "terminal-explorer" => Hsla::from(rgba(0xfbbf24ff)),
+                "proxy-explorer" => Hsla::from(rgba(0xf472b6ff)),
+                _ => Hsla::from(rgba(0x96a9e7ff)),
+            };
+            rail_entries.push((entry.item.id, resolve_icon(&entry.item.icon), if entry.item.tooltip.is_empty() { entry.item.label } else { entry.item.tooltip }, color));
         }
 
         v_flex()
@@ -625,69 +657,186 @@ impl WorkbenchShell {
             .items_center()
             .justify_between()
             .child(
-                v_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .children(rail_entries.into_iter().map(|(id, icon, tip)| {
-                        let active = left_open && self.active_rail == id;
-                        let key = id.clone();
-                        h_flex()
-                            .relative()
-                            .w(px(48.))
-                            .justify_center()
-                            .items_center()
-                            .when(active, |el| {
-                                el.child(div().absolute().left_0().top(px(5.)).bottom(px(5.)).w(px(2.5)).bg(accent).rounded_r_sm())
-                            })
-                            .child(
-                                Button::new(SharedString::from(format!("rail-{key}")))
-                                    .icon(icon)
-                                    .tooltip(tip)
-                                    .ghost()
-                                    .small()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.click_activity_item(key.clone(), window, cx);
-                                    })),
-                            )
-                    })),
+                v_flex().gap_1p5().items_center().children(rail_entries.into_iter().map(|(id, icon, tip, tint)| {
+                    let active = left_open && self.active_rail == id;
+                    let key = id.clone();
+                    h_flex()
+                        .relative()
+                        .w(px(48.))
+                        .justify_center()
+                        .items_center()
+                        .when(active, |el| el.child(div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(3.)).bg(accent).rounded_r_sm()))
+                        .child(
+                            div()
+                                .rounded_md()
+                                .when(active, |el| el.bg(Hsla::from(rgba(0x2563eb26))))
+                                .child(
+                                    Button::new(SharedString::from(format!("rail-{key}")))
+                                        .icon(Icon::new(icon).text_color(if active { tint } else { cx.theme().muted_foreground }))
+                                        .tooltip(tip)
+                                        .ghost()
+                                        .small()
+                                        .on_click(cx.listener(move |this, _, window, cx| this.click_activity_item(key.clone(), window, cx))),
+                                ),
+                        )
+                })),
             )
             .child(
+                v_flex().gap_1p5().items_center()
+                    .child(Button::new("rail-term").icon(Icon::new(LucideIcon::SquareTerminal).text_color(Hsla::from(rgba(0xfbbf24ff)))).tooltip("New Terminal").ghost().small().on_click(cx.listener(|this, _, window, cx| this.open_terminal_tab(window, cx))))
+                    .child(Button::new("rail-theme").icon(if self.store.read(cx).prefs.dark_mode { LucideIcon::Sun } else { LucideIcon::Moon }).tooltip("Toggle Dark / Light").ghost().small().on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))))
+                    .child(Button::new("rail-gear").icon(LucideIcon::Settings).tooltip("Manage — Settings, Themes, Layout").ghost().small().on_click(cx.listener(|this, _, _, cx| {
+                        this.menu_open = false;
+                        this.customize_open = false;
+                        this.gear_open = !this.gear_open;
+                        cx.notify();
+                    }))),
+            )
+    }
+
+    fn render_menu_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let items: &[(&'static str, &'static str, &'static str, LucideIcon)] = &[
+            ("new_conn", "New Connection...", "⌘⇧N", LucideIcon::Plus),
+            ("new_sql", "New SQL Console", "", LucideIcon::CodeXml),
+            ("new_term", "New Terminal", "⌃`", LucideIcon::SquareTerminal),
+            ("extensions", "Extensions & Drivers", "⌘⇧X", LucideIcon::Blocks),
+            ("customize", "Customize Layout & Tabs...", "", LucideIcon::SlidersHorizontal),
+            ("settings", "Settings", "⌘,", LucideIcon::Settings),
+            ("theme", "Toggle Color Theme", "", LucideIcon::Palette),
+        ];
+        div()
+            .id("menu-backdrop").absolute().inset_0()
+            .on_click(cx.listener(|this, _, _, cx| { this.menu_open = false; cx.notify(); }))
+            .child(
                 v_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .child(
-                        Button::new("rail-theme")
-                            .icon(if self.store.read(cx).prefs.dark_mode { LucideIcon::Sun } else { LucideIcon::Moon })
-                            .tooltip("Toggle Dark / Light Theme")
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))),
-                    )
-                    .child(
-                        Button::new("rail-settings")
-                            .icon(LucideIcon::Settings)
-                            .tooltip("Settings & Appearance Studio")
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(|this, _, window, cx| this.open_settings_tab(None, window, cx))),
-                    ),
+                    .absolute().top(px(38.)).left(px(56.)).w(px(268.))
+                    .bg(cx.theme().popover).border_1().border_color(cx.theme().border).rounded_lg().shadow_lg().p_1p5().gap_0p5()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(items.iter().map(|(id, label, shortcut, icon)| {
+                        let k = *id;
+                        h_flex()
+                            .id(SharedString::from(format!("mnu-{k}")))
+                            .px_2p5().py_1p5().gap_2().rounded_md().items_center().justify_between().cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_active))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.menu_open = false;
+                                match k {
+                                    "new_conn" => this.open_new_conn_modal(None, cx),
+                                    "new_sql" => this.open_sql_tab(window, cx),
+                                    "new_term" => this.open_terminal_tab(window, cx),
+                                    "extensions" => this.open_sidebar_container("extensions".into(), window, cx),
+                                    "customize" => { this.customize_open = true; cx.notify(); }
+                                    "settings" => this.open_settings_tab(None, window, cx),
+                                    "theme" => this.toggle_theme(window, cx),
+                                    _ => {}
+                                }
+                            }))
+                            .child(h_flex().gap_2().items_center().child(Icon::new(icon.clone()).xsmall().text_color(cx.theme().muted_foreground)).child(div().text_xs().text_color(cx.theme().foreground).child(*label)))
+                            .when(!shortcut.is_empty(), |r| r.child(div().px_1().rounded_sm().bg(cx.theme().background).border_1().border_color(cx.theme().border).text_xs().text_color(cx.theme().muted_foreground).child(*shortcut)))
+                    })),
+            )
+    }
+
+    fn render_gear_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let items: &[(&'static str, &'static str, &'static str, LucideIcon)] = &[
+            ("palette", "Command Palette...", "⌘⇧P", LucideIcon::Command),
+            ("settings", "Settings", "⌘,", LucideIcon::Settings),
+            ("extensions", "Extensions", "⌘⇧X", LucideIcon::Blocks),
+            ("themes", "Color Themes", "⌘K ⌘T", LucideIcon::Palette),
+            ("customize", "Layout Density & Rounding", "", LucideIcon::SlidersHorizontal),
+            ("term", "New Terminal", "⌃`", LucideIcon::SquareTerminal),
+        ];
+        div()
+            .id("gear-backdrop").absolute().inset_0()
+            .on_click(cx.listener(|this, _, _, cx| { this.gear_open = false; cx.notify(); }))
+            .child(
+                v_flex()
+                    .absolute().bottom(px(34.)).left(px(52.)).w(px(268.))
+                    .bg(cx.theme().popover).border_1().border_color(cx.theme().border).rounded_lg().shadow_lg().p_1p5().gap_0p5()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .children(items.iter().map(|(id, label, sc, icon)| {
+                        let k = *id;
+                        h_flex()
+                            .id(SharedString::from(format!("gr-{k}")))
+                            .px_2p5().py_1p5().gap_2().rounded_md().items_center().justify_between().cursor_pointer()
+                            .hover(|s| s.bg(cx.theme().list_active))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.gear_open = false;
+                                match k {
+                                    "palette" => { this.palette_open = true; cx.notify(); }
+                                    "settings" => this.open_settings_tab(None, window, cx),
+                                    "extensions" => this.open_sidebar_container("extensions".into(), window, cx),
+                                    "themes" => this.open_settings_tab(Some("themes".into()), window, cx),
+                                    "customize" => { this.customize_open = true; cx.notify(); }
+                                    "term" => this.open_terminal_tab(window, cx),
+                                    _ => {}
+                                }
+                            }))
+                            .child(h_flex().gap_2().items_center().child(Icon::new(icon.clone()).xsmall().text_color(cx.theme().muted_foreground)).child(div().text_xs().text_color(cx.theme().foreground).child(*label)))
+                            .when(!sc.is_empty(), |r| r.child(div().text_xs().text_color(cx.theme().muted_foreground).child(*sc)))
+                    })),
+            )
+    }
+
+    fn render_customize_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let prefs = self.store.read(cx).prefs.clone();
+        let left_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Left);
+        let bottom_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Bottom);
+        let right_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Right);
+
+        div()
+            .id("cust-backdrop").absolute().inset_0()
+            .on_click(cx.listener(|this, _, _, cx| { this.customize_open = false; cx.notify(); }))
+            .child(
+                v_flex()
+                    .absolute().top(px(40.)).right(px(16.)).w(px(360.))
+                    .bg(cx.theme().popover).border_1().border_color(cx.theme().ring).rounded_lg().shadow_lg().p_4().gap_3()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(h_flex().justify_between().items_center()
+                        .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(cx.theme().foreground).child("Customize Layout & Look"))
+                        .child(Button::new("cu-x").icon(LucideIcon::X).ghost().xsmall().on_click(cx.listener(|this, _, _, cx| { this.customize_open = false; cx.notify(); }))))
+                    .child(v_flex().gap_1p5()
+                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().muted_foreground).child("VISIBILITY"))
+                        .child(Switch::new("cu-act").checked(prefs.show_activity_bar).label("Activity Bar").on_click(cx.listener(|this, c, _, cx| { this.store.update(cx, |st, _| { st.prefs.show_activity_bar = *c; st.save_prefs(); }); cx.notify(); })))
+                        .child(Switch::new("cu-left").checked(left_open).label("Primary Side Bar").on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Left, window, cx))))
+                        .child(Switch::new("cu-bot").checked(bottom_open).label("Bottom Panel & Terminal").on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Bottom, window, cx))))
+                        .child(Switch::new("cu-right").checked(right_open).label("Secondary Inspector").on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Right, window, cx))))
+                        .child(Switch::new("cu-stat").checked(prefs.show_status_bar).label("Status Bar").on_click(cx.listener(|this, c, _, cx| { this.store.update(cx, |st, _| { st.prefs.show_status_bar = *c; st.save_prefs(); }); cx.notify(); }))))
+                    .child(v_flex().gap_1p5()
+                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().muted_foreground).child("CARDS, GAPS & VOLCANO TABS"))
+                        .child(Switch::new("cu-gap-on").checked(prefs.gapped_mode).label("Floating gapped cards").on_click(cx.listener(|this, c, window, cx| { this.store.update(cx, |st, _| { st.prefs.gapped_mode = *c; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
+                        .child(Switch::new("cu-ngap-on").checked(prefs.nested_gapped_mode).label("Nested split gaps").on_click(cx.listener(|this, c, window, cx| { this.store.update(cx, |st, _| { st.prefs.nested_gapped_mode = *c; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
+                        .child(Switch::new("cu-volc").checked(prefs.volcano_tabs).label("Curved volcano active tabs").on_click(cx.listener(|this, c, window, cx| { this.store.update(cx, |st, _| { st.prefs.volcano_tabs = *c; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
+                        .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Gap:"))
+                            .children([0.0f32, 2.0, 4.0, 6.0, 8.0].into_iter().map(|g| Button::new(SharedString::from(format!("cug-{g}"))).label(format!("{g:.0}")).xsmall().when((prefs.dock_gap_px - g).abs() < 0.1, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.dock_gap_px = g; st.prefs.gapped_mode = g > 0.0; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))
+                        .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Nested Gap:"))
+                            .children([0.0f32, 2.0, 3.0, 4.0, 6.0].into_iter().map(|g| Button::new(SharedString::from(format!("cung-{g}"))).label(format!("{g:.0}")).xsmall().when((prefs.dock_nested_gap_px - g).abs() < 0.1, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.dock_nested_gap_px = g; st.prefs.nested_gapped_mode = g > 0.0; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))
+                        .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Radius:"))
+                            .children([0.0f32, 4.0, 6.0, 8.0, 12.0].into_iter().map(|r| Button::new(SharedString::from(format!("cur-{r}"))).label(format!("{r:.0}")).xsmall().when((prefs.radius_px - r).abs() < 0.1, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.radius_px = r; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))
+                        .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Focus Ring:"))
+                            .children([0.0f32, 1.0, 1.5, 2.0].into_iter().map(|w| Button::new(SharedString::from(format!("cuw-{w}"))).label(format!("{w}")).xsmall().when((prefs.focus_ring_px - w).abs() < 0.1, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.focus_ring_px = w; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))
+                        .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Density:"))
+                            .children([DensityPreset::Compact, DensityPreset::Normal, DensityPreset::Relaxed].into_iter().map(|d| Button::new(SharedString::from(format!("cud-{d:?}"))).label(format!("{d:?}")).xsmall().when(prefs.density == d, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.density = d; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))),
             )
     }
 
     fn render_palette_overlay(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let q = self.palette_query.trim().to_ascii_lowercase();
-        let mut entries: Vec<(String, String, LucideIcon, String, String, String)> = vec![
-            ("core-ext".into(), "Extensions: Browse & Install Extensions, Drivers, Themes".into(), LucideIcon::Blocks, "sidebar".into(), "extensions".into(), String::new()),
-            ("core-settings".into(), "Preferences: Open Dynamic Settings".into(), LucideIcon::Settings, "open-settings".into(), String::new(), String::new()),
-            ("core-theme".into(), "Appearance: Toggle Dark / Light Mode".into(), LucideIcon::Moon, "toggle-theme".into(), String::new(), String::new()),
-            ("core-left".into(), "View: Toggle Primary Side Bar (Cmd/Ctrl+B)".into(), LucideIcon::PanelLeft, "dock-left".into(), String::new(), String::new()),
-            ("core-bottom".into(), "View: Toggle Bottom Panel (Cmd/Ctrl+J)".into(), LucideIcon::PanelBottom, "dock-bottom".into(), String::new(), String::new()),
-            ("core-right".into(), "View: Toggle Secondary Inspector Side Bar".into(), LucideIcon::PanelRight, "dock-right".into(), String::new(), String::new()),
+        let mut entries: Vec<(String, String, String, LucideIcon, String, String, String)> = vec![
+            ("core-term".into(), "Terminal: Open New Terminal".into(), "⌃`".into(), LucideIcon::SquareTerminal, "open-terminal".into(), String::new(), String::new()),
+            ("core-ext".into(), "Extensions: Browse & Install Packages".into(), "⌘⇧X".into(), LucideIcon::Blocks, "sidebar".into(), "extensions".into(), String::new()),
+            ("core-cust".into(), "View: Customize Layout, Gaps & Volcano Tabs".into(), String::new(), LucideIcon::SlidersHorizontal, "customize".into(), String::new(), String::new()),
+            ("core-settings".into(), "Preferences: Open Settings".into(), "⌘,".into(), LucideIcon::Settings, "open-settings".into(), String::new(), String::new()),
+            ("core-theme".into(), "Appearance: Toggle Dark / Light Mode".into(), String::new(), LucideIcon::Moon, "toggle-theme".into(), String::new(), String::new()),
+            ("core-left".into(), "View: Toggle Primary Side Bar".into(), "⌘B".into(), LucideIcon::PanelLeft, "dock-left".into(), String::new(), String::new()),
+            ("core-bottom".into(), "View: Toggle Bottom Panel".into(), "⌘J".into(), LucideIcon::PanelBottom, "dock-bottom".into(), String::new(), String::new()),
+            ("core-right".into(), "View: Toggle Secondary Inspector".into(), "⌘⇧B".into(), LucideIcon::PanelRight, "dock-right".into(), String::new(), String::new()),
         ];
         for c in self.store.read(cx).registry.contributed_commands() {
             entries.push((
                 c.command.id,
                 format!("{}: {}", if c.command.category.is_empty() { c.owner_name } else { c.command.category }, c.command.title),
+                c.command.shortcut,
                 resolve_icon(&c.command.icon),
                 c.command.handler,
                 c.command.target,
@@ -697,50 +846,35 @@ impl WorkbenchShell {
         let hits: Vec<_> = entries.into_iter().filter(|(_, label, ..)| q.is_empty() || label.to_ascii_lowercase().contains(&q)).take(14).collect();
 
         div()
-            .id("palette-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0., 0., 0., 0.45))
-            .flex()
-            .justify_center()
-            .pt(px(60.))
+            .id("palette-backdrop").absolute().inset_0().bg(hsla(0., 0., 0., 0.48)).flex().justify_center().pt(px(56.))
             .on_click(cx.listener(|this, _, _, cx| { this.palette_open = false; cx.notify(); }))
             .child(
                 v_flex()
-                    .w(px(560.))
-                    .max_h(px(420.))
-                    .bg(cx.theme().popover)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded_lg()
-                    .shadow_lg()
-                    .overflow_hidden()
+                    .w(px(580.)).max_h(px(440.)).bg(cx.theme().popover).border_1().border_color(cx.theme().ring).rounded_lg().shadow_lg().overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(div().p_2().border_b_1().border_color(cx.theme().border).child(Input::new(&self.palette_input).small()))
                     .child(
-                        v_flex()
-                            .p_1()
-                            .gap_0p5()
-                            .children(hits.into_iter().map(|(id, label, icon, handler, target, owner)| {
-                                h_flex()
-                                    .id(SharedString::from(format!("pal-{id}")))
-                                    .px_3().py_2().gap_2().rounded_md().items_center().cursor_pointer()
-                                    .hover(|s| s.bg(cx.theme().list_active))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.palette_open = false;
-                                        match handler.as_str() {
-                                            "sidebar" => this.open_sidebar_container(target.clone(), window, cx),
-                                            "toggle-theme" => this.toggle_theme(window, cx),
-                                            "dock-left" => this.toggle_dock(DockPlacement::Left, window, cx),
-                                            "dock-bottom" => this.toggle_dock(DockPlacement::Bottom, window, cx),
-                                            "dock-right" => this.toggle_dock(DockPlacement::Right, window, cx),
-                                            other => this.execute_command(other, &target, &owner, window, cx),
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(Icon::new(icon).small().text_color(cx.theme().muted_foreground))
-                                    .child(div().text_sm().text_color(cx.theme().foreground).child(label))
-                            })),
+                        v_flex().p_1().gap_0p5().children(hits.into_iter().map(|(id, label, sc, icon, handler, target, owner)| {
+                            h_flex()
+                                .id(SharedString::from(format!("pal-{id}")))
+                                .px_3().py_2().gap_2().rounded_md().items_center().justify_between().cursor_pointer()
+                                .hover(|s| s.bg(cx.theme().list_active))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.palette_open = false;
+                                    match handler.as_str() {
+                                        "sidebar" => this.open_sidebar_container(target.clone(), window, cx),
+                                        "customize" => { this.customize_open = true; }
+                                        "toggle-theme" => this.toggle_theme(window, cx),
+                                        "dock-left" => this.toggle_dock(DockPlacement::Left, window, cx),
+                                        "dock-bottom" => this.toggle_dock(DockPlacement::Bottom, window, cx),
+                                        "dock-right" => this.toggle_dock(DockPlacement::Right, window, cx),
+                                        other => this.execute_command(other, &target, &owner, window, cx),
+                                    }
+                                    cx.notify();
+                                }))
+                                .child(h_flex().gap_2().items_center().child(Icon::new(icon).small().text_color(Hsla::from(rgba(0x60a5faff)))).child(div().text_sm().text_color(cx.theme().foreground).child(label)))
+                                .when(!sc.is_empty(), |r| r.child(div().px_1p5().py_0p5().rounded_sm().bg(cx.theme().background).border_1().border_color(cx.theme().border).text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).child(sc)))
+                        })),
                     ),
             )
     }
@@ -753,271 +887,144 @@ impl WorkbenchShell {
         let warn = cx.theme().warning;
 
         div()
-            .id("dep-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0., 0., 0., 0.55))
-            .flex()
-            .items_center()
-            .justify_center()
+            .id("dep-backdrop").absolute().inset_0().bg(hsla(0., 0., 0., 0.55)).flex().items_center().justify_center()
             .on_click(cx.listener(|this, _, _, cx| { this.dep_denial = None; cx.notify(); }))
             .child(
-                v_flex()
-                    .w(px(520.))
-                    .bg(cx.theme().popover)
-                    .border_1()
-                    .border_color(warn)
-                    .rounded_lg()
-                    .shadow_lg()
-                    .p_5()
-                    .gap_3()
+                v_flex().w(px(520.)).bg(cx.theme().popover).border_1().border_color(warn).rounded_lg().shadow_lg().p_5().gap_3()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(Icon::new(LucideIcon::TriangleAlert).text_color(warn))
-                            .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(cx.theme().foreground).child("Required Extension Missing")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(cx.theme().foreground)
-                            .child(format!(
-                                "Direct installation of '{}' ({}) was denied because its parent extension '{}' ({}) is not installed or enabled.",
-                                drv_manifest.name, drv_manifest.id, req_name, req_id
-                            )),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Drivers attach to an extension's UI, sidebar, menu, and settings slot. Install the suggested extension first, or install both together."),
-                    )
-                    .child(
-                        h_flex()
-                            .justify_end()
-                            .gap_2()
-                            .child(
-                                Button::new("dep-cancel").label("Cancel").ghost().small()
-                                    .on_click(cx.listener(|this, _, _, cx| { this.dep_denial = None; cx.notify(); })),
-                            )
-                            .when_some(req_manifest.clone(), |row, rm| {
-                                let rm_only = rm.clone();
-                                let rm_both = rm;
-                                let drv_both = drv_manifest.clone();
-                                row.child(
-                                    Button::new("dep-inst-ext").label(format!("Install {req_name}")).small()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.dep_denial = None;
-                                            this.handle_install(rm_only.clone(), window, cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("dep-inst-both").icon(LucideIcon::Download).label("Install Extension + Driver").primary().small()
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            this.dep_denial = None;
-                                            this.handle_install(rm_both.clone(), window, cx);
-                                            if this.store.read(cx).registry.is_enabled(&rm_both.id) {
-                                                this.handle_install(drv_both.clone(), window, cx);
-                                            }
-                                        })),
-                                )
-                            }),
-                    ),
+                    .child(h_flex().gap_2().items_center().child(Icon::new(LucideIcon::TriangleAlert).text_color(warn)).child(div().text_lg().font_weight(FontWeight::BOLD).child("Required Extension Missing")))
+                    .child(div().text_sm().child(format!("Direct install of '{}' ({}) was denied because '{}' ({}) is not installed.", drv_manifest.name, drv_manifest.id, req_name, req_id)))
+                    .child(h_flex().justify_end().gap_2()
+                        .child(Button::new("dep-cancel").label("Cancel").ghost().small().on_click(cx.listener(|this, _, _, cx| { this.dep_denial = None; cx.notify(); })))
+                        .when_some(req_manifest, |row, rm| {
+                            let rm_only = rm.clone();
+                            let rm_both = rm;
+                            let drv_both = drv_manifest.clone();
+                            row.child(Button::new("dep-inst-ext").label(format!("Install {req_name}")).small().on_click(cx.listener(move |this, _, window, cx| { this.dep_denial = None; this.handle_install(rm_only.clone(), window, cx); })))
+                                .child(Button::new("dep-inst-both").icon(LucideIcon::Download).label("Install Both").primary().small().on_click(cx.listener(move |this, _, window, cx| {
+                                    this.dep_denial = None;
+                                    this.handle_install(rm_both.clone(), window, cx);
+                                    if this.store.read(cx).registry.is_enabled(&rm_both.id) {
+                                        this.handle_install(drv_both.clone(), window, cx);
+                                    }
+                                })))
+                        })),
             )
     }
 
     fn render_uninstall_prompt(&self, ext_id: &str, deps: &[String], cx: &mut Context<Self>) -> impl IntoElement {
         let id = ext_id.to_string();
         div()
-            .id("un-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0., 0., 0., 0.55))
-            .flex()
-            .items_center()
-            .justify_center()
+            .id("un-backdrop").absolute().inset_0().bg(hsla(0., 0., 0., 0.55)).flex().items_center().justify_center()
             .on_click(cx.listener(|this, _, _, cx| { this.uninstall_prompt = None; cx.notify(); }))
             .child(
-                v_flex()
-                    .w(px(480.))
-                    .bg(cx.theme().popover)
-                    .border_1()
-                    .border_color(cx.theme().warning)
-                    .rounded_lg()
-                    .shadow_lg()
-                    .p_5()
-                    .gap_3()
+                v_flex().w(px(480.)).bg(cx.theme().popover).border_1().border_color(cx.theme().warning).rounded_lg().shadow_lg().p_5().gap_3()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(div().text_lg().font_weight(FontWeight::BOLD).child("Dependent Drivers Installed"))
-                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child(format!(
-                        "Extension '{ext_id}' is required by: {}. Remove all dependent drivers along with it?",
-                        deps.join(", ")
-                    )))
-                    .child(
-                        h_flex().justify_end().gap_2()
-                            .child(Button::new("un-cancel").label("Cancel").ghost().small().on_click(cx.listener(|this, _, _, cx| { this.uninstall_prompt = None; cx.notify(); })))
-                            .child(Button::new("un-cascade").label("Uninstall All").primary().small().on_click(cx.listener(move |this, _, window, cx| {
-                                this.handle_uninstall(id.clone(), true, window, cx);
-                            }))),
-                    ),
+                    .child(div().text_sm().text_color(cx.theme().muted_foreground).child(format!("Extension '{ext_id}' is required by: {}. Remove all dependent drivers?", deps.join(", "))))
+                    .child(h_flex().justify_end().gap_2()
+                        .child(Button::new("un-cancel").label("Cancel").ghost().small().on_click(cx.listener(|this, _, _, cx| { this.uninstall_prompt = None; cx.notify(); })))
+                        .child(Button::new("un-cascade").label("Uninstall All").primary().small().on_click(cx.listener(move |this, _, window, cx| this.handle_uninstall(id.clone(), true, window, cx))))),
             )
     }
 
     fn render_connection_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let installed_drivers: Vec<PackageManifest> = self
-            .store
-            .read(cx)
-            .registry
-            .installed_drivers_for_slot("database")
-            .into_iter()
-            .filter_map(|p| p.manifest.engine_kind().map(|_| p.manifest.clone()))
-            .collect();
-        let selected_engine = self
-            .store
-            .read(cx)
-            .registry
-            .find(&self.conn_driver_id)
-            .and_then(|p| p.manifest.engine_kind())
-            .unwrap_or(EngineKind::Sqlite);
+        let installed_drivers: Vec<PackageManifest> = self.store.read(cx).registry.installed_drivers_for_slot("database").into_iter().filter_map(|p| p.manifest.engine_kind().map(|_| p.manifest.clone())).collect();
+        let selected_engine = self.store.read(cx).registry.find(&self.conn_driver_id).and_then(|p| p.manifest.engine_kind()).unwrap_or(EngineKind::Sqlite);
         let is_sqlite = selected_engine == EngineKind::Sqlite;
         let is_url = matches!(selected_engine, EngineKind::Clickhouse | EngineKind::HttpApi);
 
         div()
-            .id("conn-backdrop")
-            .absolute()
-            .inset_0()
-            .bg(hsla(0., 0., 0., 0.5))
-            .flex()
-            .items_center()
-            .justify_center()
+            .id("conn-backdrop").absolute().inset_0().bg(hsla(0., 0., 0., 0.55)).flex().items_center().justify_center()
             .on_click(cx.listener(|this, _, _, cx| { this.conn_modal_open = false; cx.notify(); }))
             .child(
-                v_flex()
-                    .w(px(560.))
-                    .bg(cx.theme().popover)
-                    .border_1()
-                    .border_color(cx.theme().border)
-                    .rounded_lg()
-                    .shadow_lg()
-                    .p_5()
-                    .gap_3()
+                v_flex().w(px(560.)).bg(cx.theme().popover).border_1().border_color(cx.theme().border).rounded_lg().shadow_lg().p_5().gap_3()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(div().text_lg().font_weight(FontWeight::BOLD).text_color(cx.theme().foreground).child("New Connection (Installed Drivers)"))
-                            .child(Button::new("cm-close").icon(LucideIcon::X).ghost().xsmall().on_click(cx.listener(|this, _, _, cx| { this.conn_modal_open = false; cx.notify(); }))),
-                    )
-                    .child(
-                        h_flex().gap_1p5().flex_wrap()
-                            .children(installed_drivers.into_iter().map(|dm| {
-                                let did = dm.id.clone();
-                                let eng = dm.engine_kind().unwrap_or(EngineKind::Sqlite);
-                                Button::new(SharedString::from(format!("cm-drv-{did}")))
-                                    .icon(resolve_icon(dm.display_icon()))
-                                    .label(dm.name)
-                                    .xsmall()
-                                    .when(self.conn_driver_id == did, |b| b.primary())
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.conn_driver_id = did.clone();
-                                        if let Some(port) = eng.default_port() {
-                                            this.conn_port_in.update(cx, |i, cx| i.set_value(port.to_string(), window, cx));
-                                        }
-                                        cx.notify();
-                                    }))
-                            }))
-                            .child(
-                                Button::new("cm-get-more")
-                                    .icon(LucideIcon::Download)
-                                    .label("Get More Drivers")
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.conn_modal_open = false;
-                                        this.open_sidebar_container("extensions".to_string(), window, cx);
-                                    })),
-                            ),
-                    )
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Only installed drivers appear here. Install PostgreSQL, MySQL, Redis, Valkey, ClickHouse, and more from Extensions."))
+                    .child(h_flex().justify_between().items_center()
+                        .child(div().text_lg().font_weight(FontWeight::BOLD).child("New Connection (Installed Drivers)"))
+                        .child(Button::new("cm-close").icon(LucideIcon::X).ghost().xsmall().on_click(cx.listener(|this, _, _, cx| { this.conn_modal_open = false; cx.notify(); }))))
+                    .child(h_flex().gap_1p5().flex_wrap()
+                        .children(installed_drivers.into_iter().map(|dm| {
+                            let did = dm.id.clone();
+                            let eng = dm.engine_kind().unwrap_or(EngineKind::Sqlite);
+                            Button::new(SharedString::from(format!("cm-drv-{did}"))).icon(resolve_icon(dm.display_icon())).label(dm.name).xsmall().when(self.conn_driver_id == did, |b| b.primary())
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.conn_driver_id = did.clone();
+                                    if let Some(port) = eng.default_port() { this.conn_port_in.update(cx, |i, cx| i.set_value(port.to_string(), window, cx)); }
+                                    cx.notify();
+                                }))
+                        }))
+                        .child(Button::new("cm-get-more").icon(LucideIcon::Download).label("Get Drivers").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| { this.conn_modal_open = false; this.open_sidebar_container("extensions".into(), window, cx); }))))
                     .child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Display Name")).child(Input::new(&self.conn_name_in).small()))
-                    .when(is_sqlite, |el| {
-                        el.child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("SQLite File Path")).child(Input::new(&self.conn_file_in).small()))
-                    })
-                    .when(is_url, |el| {
-                        el.child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Endpoint URL")).child(Input::new(&self.conn_url_in).small()))
-                    })
+                    .when(is_sqlite, |el| el.child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("SQLite File Path")).child(Input::new(&self.conn_file_in).small())))
+                    .when(is_url, |el| el.child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Endpoint URL")).child(Input::new(&self.conn_url_in).small())))
                     .when(!is_sqlite && !is_url, |el| {
-                        el.child(
-                            h_flex().gap_2()
-                                .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Host")).child(Input::new(&self.conn_host_in).small()))
-                                .child(v_flex().w(px(110.)).gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Port")).child(Input::new(&self.conn_port_in).small())),
-                        )
-                        .child(
-                            h_flex().gap_2()
-                                .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Database")).child(Input::new(&self.conn_db_in).small()))
-                                .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Username")).child(Input::new(&self.conn_user_in).small())),
-                        )
+                        el.child(h_flex().gap_2()
+                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Host")).child(Input::new(&self.conn_host_in).small()))
+                            .child(v_flex().w(px(110.)).gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Port")).child(Input::new(&self.conn_port_in).small())))
+                        .child(h_flex().gap_2()
+                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Database")).child(Input::new(&self.conn_db_in).small()))
+                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Username")).child(Input::new(&self.conn_user_in).small())))
                         .child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Password")).child(Input::new(&self.conn_pass_in).small()))
                     })
-                    .child(
-                        h_flex().gap_4()
-                            .child(Switch::new("cm-tls").checked(self.conn_tls).label("TLS").on_click(cx.listener(|this, c, _, cx| { this.conn_tls = *c; cx.notify(); })))
-                            .child(Switch::new("cm-ro").checked(self.conn_read_only).label("Read-only guardrail").on_click(cx.listener(|this, c, _, cx| { this.conn_read_only = *c; cx.notify(); }))),
-                    )
-                    .when(!self.conn_modal_msg.is_empty(), |el| {
-                        el.child(div().text_xs().text_color(cx.theme().muted_foreground).child(self.conn_modal_msg.clone()))
-                    })
-                    .child(
-                        h_flex().justify_end().gap_2()
-                            .child(
-                                Button::new("cm-test").label("Test Connection").small().on_click(cx.listener(|this, _, _, cx| {
-                                    let profile = this.build_profile_from_modal(cx);
-                                    let hub = this.store.read(cx).hub.clone();
-                                    this.conn_modal_msg = match hub.ping(&profile) {
-                                        Ok(ms) => format!("Connected in {ms} ms"),
-                                        Err(e) => format!("Failed: {e}"),
-                                    };
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                Button::new("cm-save").label("Save Connection").primary().small().on_click(cx.listener(|this, _, window, cx| {
-                                    let profile = this.build_profile_from_modal(cx);
-                                    let pid = profile.id.clone();
-                                    this.store.update(cx, |st, cx| {
-                                        st.connections.push(profile);
-                                        st.active_connection_id = Some(pid.clone());
-                                        st.save_connections();
-                                        let _ = st.refresh_tables(&pid);
-                                        cx.notify();
-                                    });
-                                    this.sync_logs_and_problems(window, cx);
+                    .child(h_flex().gap_4()
+                        .child(Switch::new("cm-tls").checked(self.conn_tls).label("TLS").on_click(cx.listener(|this, c, _, cx| { this.conn_tls = *c; cx.notify(); })))
+                        .child(Switch::new("cm-ro").checked(self.conn_read_only).label("Read-only guardrail").on_click(cx.listener(|this, c, _, cx| { this.conn_read_only = *c; cx.notify(); }))))
+                    .when(!self.conn_modal_msg.is_empty(), |el| el.child(div().text_xs().text_color(cx.theme().muted_foreground).child(self.conn_modal_msg.clone())))
+                    .child(h_flex().justify_end().gap_2()
+                        .child(Button::new("cm-test").label("Test Connection").small().on_click(cx.listener(|this, _, _, cx| {
+                            let profile = this.build_profile_from_modal(cx);
+                            let hub = this.store.read(cx).hub.clone();
+                            this.conn_modal_msg = match hub.ping(&profile) { Ok(ms) => format!("Connected in {ms} ms"), Err(e) => format!("Failed: {e}") };
+                            cx.notify();
+                        })))
+                        .child(Button::new("cm-save").label("Save & Connect").primary().small().on_click(cx.listener(|this, _, window, cx| {
+                            let profile = this.build_profile_from_modal(cx);
+                            let pid = profile.id.clone();
+                            let res = this.store.update(cx, |st, cx| {
+                                st.connections.push(profile);
+                                st.save_connections();
+                                let r = st.connect_session(&pid);
+                                cx.notify();
+                                r
+                            });
+                            this.sync_logs_and_problems(window, cx);
+                            match res {
+                                Ok(n) => {
                                     this.conn_modal_open = false;
-                                    this.toast_msg = "Saved connection".to_string();
-                                    cx.notify();
-                                })),
-                            ),
-                    ),
+                                    this.toast_msg = format!("Saved & connected ({n} objects)");
+                                }
+                                Err(e) => {
+                                    this.conn_modal_msg = format!("Saved profile, but connection failed: {e}");
+                                    this.toast_msg = format!("Saved (connect failed: {e})");
+                                }
+                            }
+                            cx.notify();
+                        })))),
             )
     }
 }
 
 impl Render for WorkbenchShell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_label, engine_label, keymap_label, counts, left_status, right_status, rss_mb) = {
+        let (active_label, active_conn_sess, engine_tag, eng_fg, eng_bg, active_sess, keymap_label, counts, left_status, right_status, rss_mb, prefs) = {
             let st = self.store.read(cx);
             let conn = st.active_connection();
+            let conn_sess = conn.map(|c| st.active_session_count(&c.id)).unwrap_or(0);
+            let (tag, tfg, tbg) = conn.map(|c| engine_badge(c.engine)).unwrap_or(("NONE", cx.theme().muted_foreground, cx.theme().secondary));
             (
-                conn.map(|c| c.name.clone()).unwrap_or_else(|| "No Connection".to_string()),
-                conn.map(|c| c.engine.label().to_string()).unwrap_or_else(|| "—".to_string()),
+                conn.map(|c| c.name.clone()).unwrap_or_else(|| "No Connection".into()),
+                conn_sess,
+                tag,
+                tfg,
+                tbg,
+                st.total_active_sessions(),
                 st.prefs.keymap.label(),
                 st.registry.counts(),
                 st.registry.contributed_status_items("left"),
                 st.registry.contributed_status_items("right"),
                 process_rss_mb(),
+                st.prefs.clone(),
             )
         };
         let border = cx.theme().border;
@@ -1030,8 +1037,9 @@ impl Render for WorkbenchShell {
             .size_full()
             .relative()
             .bg(cx.theme().background)
-            .on_action(cx.listener(|this, _: &OpenPalette, _, cx| { this.palette_open = !this.palette_open; cx.notify(); }))
+            .on_action(cx.listener(|this, _: &OpenPalette, _, cx| { this.close_popovers(); this.palette_open = !this.palette_open; cx.notify(); }))
             .on_action(cx.listener(|this, _: &OpenNewConnection, _, cx| this.open_new_conn_modal(None, cx)))
+            .on_action(cx.listener(|this, _: &OpenNewTerminal, window, cx| this.open_terminal_tab(window, cx)))
             .on_action(cx.listener(|this, _: &OpenExtensions, window, cx| this.open_sidebar_container("extensions".into(), window, cx)))
             .on_action(cx.listener(|this, _: &ToggleLeftDock, window, cx| this.toggle_dock(DockPlacement::Left, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleBottomDock, window, cx| this.toggle_dock(DockPlacement::Bottom, window, cx)))
@@ -1040,37 +1048,62 @@ impl Render for WorkbenchShell {
             .child(
                 TitleBar::new().child(
                     h_flex()
-                        .flex_1()
-                        .items_center()
-                        .justify_between()
-                        .pr_2()
+                        .flex_1().items_center().justify_between().pr_2().gap_2()
                         .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(Icon::new(LucideIcon::Layers).small().text_color(cx.theme().primary))
-                                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child("andclient"))
-                                .child(div().text_xs().text_color(muted).child(format!("— {active_label}"))),
-                        )
-                        .child(
-                            Button::new("tb-palette")
-                                .icon(LucideIcon::Search)
-                                .label("Search commands...  Cmd/Ctrl+P")
-                                .tooltip("Open Command Center")
-                                .ghost()
-                                .xsmall()
-                                .on_click(cx.listener(|this, _, _, cx| { this.palette_open = true; cx.notify(); })),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .items_center()
-                                .child(Button::new("tb-left").icon(LucideIcon::PanelLeft).tooltip("Toggle Primary Side Bar (Cmd/Ctrl+B)").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Left, window, cx))))
-                                .child(Button::new("tb-bottom").icon(LucideIcon::PanelBottom).tooltip("Toggle Bottom Panel (Cmd/Ctrl+J)").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Bottom, window, cx))))
-                                .child(Button::new("tb-right").icon(LucideIcon::PanelRight).tooltip("Toggle Secondary Side Bar").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Right, window, cx))))
+                            h_flex().gap_1p5().items_center()
                                 .child(
-                                    div()
-                                        .px_2().py_0p5().rounded_md().border_1().border_color(border)
+                                    div().size(px(22.)).rounded_md().bg(Hsla::from(rgba(0x2563ebff))).flex().items_center().justify_center()
+                                        .child(Icon::new(LucideIcon::Layers).xsmall().text_color(Hsla::from(rgba(0xeeefffff)))),
+                                )
+                                .child(div().text_sm().font_weight(FontWeight::BOLD).child("andclient"))
+                                .child(Button::new("tb-menu").icon(LucideIcon::Menu).tooltip("Application Menu").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| {
+                                    this.customize_open = false; this.gear_open = false; this.menu_open = !this.menu_open; cx.notify();
+                                })))
+                                // Mode switcher pills: IDE | DB | API | Term
+                                .child(
+                                    h_flex().p_0p5().gap_0p5().rounded_md().bg(cx.theme().background).border_1().border_color(border)
+                                        .children([("db", "DB"), ("ide", "IDE"), ("api", "API"), ("term", "Term")].into_iter().map(|(k, lbl)| {
+                                            let active = prefs.workspace_mode == k;
+                                            Button::new(SharedString::from(format!("mode-{k}"))).label(lbl).xsmall()
+                                                .when(active, |b| b.primary())
+                                                .when(!active, |b| b.ghost())
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.store.update(cx, |st, _| { st.prefs.workspace_mode = k.into(); st.save_prefs(); });
+                                                    match k {
+                                                        "db" => this.open_sidebar_container("dbclient-explorer".into(), window, cx),
+                                                        "ide" => this.open_sidebar_container("explorer".into(), window, cx),
+                                                        "api" => { this.open_api_tab(window, cx); }
+                                                        "term" => { this.open_terminal_tab(window, cx); }
+                                                        _ => {}
+                                                    }
+                                                }))
+                                        })),
+                                ),
+                        )
+                        // Rounded Command Center Search Pill
+                        .child(
+                            h_flex()
+                                .id("tb-cmd-center")
+                                .px_3().py_1().gap_2().rounded_md().bg(cx.theme().background).border_1().border_color(border)
+                                .min_w(px(280.)).cursor_pointer().items_center().justify_between()
+                                .hover(|s| s.border_color(cx.theme().ring))
+                                .on_click(cx.listener(|this, _, _, cx| { this.close_popovers(); this.palette_open = true; cx.notify(); }))
+                                .child(h_flex().gap_1p5().items_center()
+                                    .child(Icon::new(LucideIcon::Search).xsmall().text_color(muted))
+                                    .child(div().text_xs().text_color(muted).child("Search commands, tables, or extensions...")))
+                                .child(div().px_1().rounded_sm().bg(cx.theme().secondary).border_1().border_color(border).text_xs().text_color(muted).child("⌘P")),
+                        )
+                        .child(
+                            h_flex().gap_1().items_center()
+                                .child(Button::new("tb-cust").icon(LucideIcon::SlidersHorizontal).tooltip("Customize Layout, Gaps, Rounding & Volcano Tabs").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| {
+                                    this.menu_open = false; this.gear_open = false; this.customize_open = !this.customize_open; cx.notify();
+                                })))
+                                .child(Button::new("tb-left").icon(LucideIcon::PanelLeft).tooltip("Toggle Primary Side Bar (⌘B)").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Left, window, cx))))
+                                .child(Button::new("tb-bottom").icon(LucideIcon::PanelBottom).tooltip("Toggle Bottom Panel / Terminal (⌘J)").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Bottom, window, cx))))
+                                .child(Button::new("tb-right").icon(LucideIcon::PanelRight).tooltip("Toggle Secondary Inspector").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Right, window, cx))))
+                                .child(Button::new("tb-run").icon(LucideIcon::Play).tooltip("Open SQL Console").primary().xsmall().on_click(cx.listener(|this, _, window, cx| this.open_sql_tab(window, cx))))
+                                .child(
+                                    div().px_2().py_0p5().rounded_md().bg(rss_col.opacity(0.14)).border_1().border_color(rss_col.opacity(0.4))
                                         .text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(rss_col)
                                         .child(format!("{rss_mb:.1} MB")),
                                 ),
@@ -1078,41 +1111,36 @@ impl Render for WorkbenchShell {
                 ),
             )
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_activity_bar(cx))
+                h_flex().flex_1().min_h_0()
+                    .when(prefs.show_activity_bar, |el| el.child(self.render_activity_bar(cx)))
                     .child(div().flex_1().min_w_0().h_full().child(self.dock_area.clone())),
             )
-            .child(
-                StatusBar::new()
-                    .left(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .child(
-                                h_flex().gap_1p5().items_center()
-                                    .child(div().size(px(8.)).rounded_full().bg(ok_col))
-                                    .child(div().text_xs().child(format!("{active_label} ({engine_label})"))),
-                            )
-                            .children(left_status.into_iter().map(|s| {
-                                div().text_xs().text_color(muted).child(s.item.text)
-                            }))
-                            .child(div().text_xs().text_color(muted).child(self.toast_msg.clone())),
-                    )
-                    .right(
-                        h_flex()
-                            .gap_3()
-                            .items_center()
-                            .children(right_status.into_iter().map(|s| {
-                                div().text_xs().text_color(muted).child(s.item.text)
-                            }))
-                            .child(div().text_xs().text_color(muted).child(format!("{} ext · {} drv · {} thm", counts.0, counts.1, counts.2)))
-                            .child(div().text_xs().text_color(muted).child(format!("Keymap: {keymap_label}")))
-                            .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(rss_col).child(format!("RSS {rss_mb:.1}/200 MB")))
-                            .child(div().text_xs().text_color(muted).child(format!("v{}", env!("CARGO_PKG_VERSION")))),
-                    ),
-            )
+            .when(prefs.show_status_bar, |el| {
+                el.child(
+                    StatusBar::new()
+                        .left(
+                            h_flex().gap_2p5().items_center()
+                                .child(h_flex().gap_1p5().items_center()
+                                    .child(div().size(px(7.)).rounded_full().bg(if active_conn_sess > 0 { ok_col } else { muted }))
+                                    .child(div().px_1().rounded_sm().bg(eng_bg).text_xs().font_weight(FontWeight::BOLD).text_color(eng_fg).child(engine_tag))
+                                    .child(div().text_xs().child(active_label)))
+                                .child(div().px_1p5().py_0p5().rounded_sm().bg(Hsla::from(rgba(0x4ade801e))).text_xs().text_color(ok_col).child(format!("Sessions: {active_sess}")))
+                                .children(left_status.into_iter().map(|s| div().text_xs().text_color(muted).child(s.item.text)))
+                                .child(div().text_xs().text_color(muted).child(self.toast_msg.clone())),
+                        )
+                        .right(
+                            h_flex().gap_3().items_center()
+                                .children(right_status.into_iter().map(|s| div().text_xs().text_color(muted).child(s.item.text)))
+                                .child(div().text_xs().text_color(muted).child(format!("{} ext · {} drv · {} thm", counts.0, counts.1, counts.2)))
+                                .child(div().text_xs().text_color(muted).child(format!("Keymap: {keymap_label}")))
+                                .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(rss_col).child(format!("RSS {rss_mb:.1}/200 MB")))
+                                .child(div().text_xs().text_color(muted).child(format!("v{}", env!("CARGO_PKG_VERSION")))),
+                        ),
+                )
+            })
+            .when(self.menu_open, |el| el.child(self.render_menu_popover(cx)))
+            .when(self.gear_open, |el| el.child(self.render_gear_popover(cx)))
+            .when(self.customize_open, |el| el.child(self.render_customize_popover(cx)))
             .when(self.palette_open, |el| el.child(self.render_palette_overlay(cx)))
             .when_some(self.dep_denial.as_ref(), |el, d| el.child(self.render_dependency_denial_modal(d, cx)))
             .when_some(self.uninstall_prompt.as_ref(), |el, (ext_id, deps)| el.child(self.render_uninstall_prompt(ext_id, deps, cx)))
@@ -1142,6 +1170,7 @@ fn main() {
                 "extensions_enabled": exts,
                 "drivers_enabled": drvs,
                 "themes_enabled": themes,
+                "active_sessions": store.total_active_sessions(),
                 "connections": store.connections.len(),
                 "tables": tables_total,
                 "rss_mb": (rss * 100.0).round() / 100.0,
@@ -1159,6 +1188,7 @@ fn main() {
             KeyBinding::new("cmd-shift-p", OpenPalette, None),
             KeyBinding::new("ctrl-p", OpenPalette, None),
             KeyBinding::new("ctrl-shift-p", OpenPalette, None),
+            KeyBinding::new("ctrl-`", OpenNewTerminal, None),
             KeyBinding::new("cmd-shift-x", OpenExtensions, None),
             KeyBinding::new("ctrl-shift-x", OpenExtensions, None),
             KeyBinding::new("cmd-shift-n", OpenNewConnection, None),
@@ -1172,8 +1202,8 @@ fn main() {
         ]);
 
         let opts = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(None, size(px(1380.), px(880.)), cx)),
-            window_min_size: Some(size(px(860.), px(540.))),
+            window_bounds: Some(WindowBounds::centered(None, size(px(1420.), px(900.)), cx)),
+            window_min_size: Some(size(px(880.), px(560.))),
             ..TitleBar::window_options()
         };
         gpui_kit::open_window(opts, cx, |window, cx| {

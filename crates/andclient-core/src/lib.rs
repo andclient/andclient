@@ -170,6 +170,31 @@ pub struct ColumnInfo {
     pub primary_key: bool,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct IndexInfo {
+    pub name: String,
+    #[serde(default)]
+    pub unique: bool,
+    #[serde(default)]
+    pub columns: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ForeignKeyInfo {
+    pub column: String,
+    pub ref_table: String,
+    pub ref_column: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DbUserInfo {
+    pub name: String,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub detail: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TableInfo {
     pub schema: String,
@@ -177,6 +202,44 @@ pub struct TableInfo {
     pub kind: String,
     pub row_estimate: Option<i64>,
     pub columns: Vec<ColumnInfo>,
+    #[serde(default)]
+    pub indexes: Vec<IndexInfo>,
+    #[serde(default)]
+    pub foreign_keys: Vec<ForeignKeyInfo>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DatabaseSchemaInfo {
+    #[serde(default)]
+    pub tables: Vec<TableInfo>,
+    #[serde(default)]
+    pub views: Vec<TableInfo>,
+    #[serde(default)]
+    pub triggers: Vec<(String, String)>,
+    #[serde(default)]
+    pub users: Vec<DbUserInfo>,
+    #[serde(default)]
+    pub props: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionState {
+    Active,
+    Paused,
+    Closed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DbSession {
+    pub id: String,
+    pub conn_id: String,
+    pub label: String,
+    pub state: SessionState,
+    pub opened_at: String,
+    pub queries_run: u64,
+    pub last_latency_ms: Option<u64>,
+    pub last_sql: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,6 +488,24 @@ pub struct UiPreferences {
     pub active_theme_id: Option<String>,
     pub density: DensityPreset,
     pub radius_px: f32,
+    #[serde(default = "default_true")]
+    pub gapped_mode: bool,
+    #[serde(default = "default_true")]
+    pub nested_gapped_mode: bool,
+    #[serde(default = "default_dock_gap")]
+    pub dock_gap_px: f32,
+    #[serde(default = "default_nested_gap")]
+    pub dock_nested_gap_px: f32,
+    #[serde(default = "default_focus_ring")]
+    pub focus_ring_px: f32,
+    #[serde(default = "default_true")]
+    pub volcano_tabs: bool,
+    #[serde(default = "default_true")]
+    pub show_activity_bar: bool,
+    #[serde(default = "default_true")]
+    pub show_status_bar: bool,
+    #[serde(default = "default_mode")]
+    pub workspace_mode: String,
     pub font_size_px: f32,
     pub ui_font: String,
     pub mono_font: String,
@@ -436,15 +517,30 @@ pub struct UiPreferences {
     pub release_manifest_url: String,
 }
 
+fn default_true() -> bool { true }
+fn default_dock_gap() -> f32 { 4.0 }
+fn default_nested_gap() -> f32 { 3.0 }
+fn default_focus_ring() -> f32 { 1.5 }
+fn default_mode() -> String { "db".to_string() }
+
 impl Default for UiPreferences {
     fn default() -> Self {
         Self {
             onboarding_done: false,
             dark_mode: true,
-            theme_name: "Default Dark".to_string(),
+            theme_name: "Volcano Cobalt".to_string(),
             active_theme_id: None,
             density: DensityPreset::Normal,
-            radius_px: 6.0,
+            radius_px: 8.0,
+            gapped_mode: true,
+            nested_gapped_mode: true,
+            dock_gap_px: 4.0,
+            dock_nested_gap_px: 3.0,
+            focus_ring_px: 1.5,
+            volcano_tabs: true,
+            show_activity_bar: true,
+            show_status_bar: true,
+            workspace_mode: "db".to_string(),
             font_size_px: 13.0,
             ui_font: ".SystemUIFont".to_string(),
             mono_font: "Menlo".to_string(),

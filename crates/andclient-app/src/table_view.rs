@@ -153,15 +153,43 @@ impl TableDelegate for ResultTableDelegate {
         let Some(val) = self.cell_value(row_ix, col_ix) else {
             return div().into_any_element();
         };
-        let (text, color, is_mono) = match val {
-            CellValue::Null => ("NULL".to_string(), cx.theme().muted_foreground, true),
-            CellValue::Bool(b) => (b.to_string(), cx.theme().accent_foreground, true),
-            CellValue::Int(i) => (i.to_string(), cx.theme().foreground, true),
-            CellValue::Float(f) => (format!("{f}"), cx.theme().foreground, true),
-            CellValue::Json(v) => (v.to_string(), cx.theme().info, true),
-            CellValue::Bytes(_) => (val.display(), cx.theme().warning, true),
-            CellValue::Text(s) => (s.clone(), cx.theme().foreground, false),
+        let (text, color, is_mono, pill_bg) = match val {
+            CellValue::Null => ("NULL".to_string(), cx.theme().muted_foreground, true, None),
+            CellValue::Bool(b) => (
+                b.to_string(),
+                if *b { Hsla::from(rgba(0x4ade80ff)) } else { Hsla::from(rgba(0xf87171ff)) },
+                true,
+                Some(if *b { Hsla::from(rgba(0x4ade8022)) } else { Hsla::from(rgba(0xf8717122)) }),
+            ),
+            CellValue::Int(i) => (i.to_string(), Hsla::from(rgba(0xffb596ff)), true, None),
+            CellValue::Float(f) => (format!("{f}"), Hsla::from(rgba(0xffb596ff)), true, None),
+            CellValue::Json(v) => (v.to_string(), Hsla::from(rgba(0x60a5faff)), true, None),
+            CellValue::Bytes(_) => (val.display(), Hsla::from(rgba(0xfbbf24ff)), true, None),
+            CellValue::Text(s) => match s.as_str() {
+                "paid" | "active" | "ok" | "completed" => (s.clone(), Hsla::from(rgba(0x4ade80ff)), false, Some(Hsla::from(rgba(0x4ade8022)))),
+                "shipped" | "enterprise" | "admin" => (s.clone(), Hsla::from(rgba(0x60a5faff)), false, Some(Hsla::from(rgba(0x2563eb33)))),
+                "pending" | "pro" | "trial" => (s.clone(), Hsla::from(rgba(0xfbbf24ff)), false, Some(Hsla::from(rgba(0xfbbf2422)))),
+                "refunded" | "cancelled" | "failed" | "error" => (s.clone(), Hsla::from(rgba(0xf87171ff)), false, Some(Hsla::from(rgba(0xf8717122)))),
+                _ => (s.clone(), cx.theme().foreground, false, None),
+            },
         };
+        if let Some(bg) = pill_bg {
+            return h_flex()
+                .w_full()
+                .items_center()
+                .child(
+                    div()
+                        .px_1p5()
+                        .py_0p5()
+                        .rounded_sm()
+                        .bg(bg)
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color)
+                        .child(text),
+                )
+                .into_any_element();
+        }
         let mut el = div()
             .w_full()
             .truncate()

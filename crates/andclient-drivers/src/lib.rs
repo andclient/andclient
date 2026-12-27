@@ -1,9 +1,9 @@
 //! Real database, key-value, ClickHouse HTTP, and REST API execution drivers.
 
 use andclient_core::{
-    CellValue, ColumnInfo, ConnProfile, CoreError, EngineKind, MarketplacePackage,
-    PackageManifest, QueryResult, ReleaseManifest, TableInfo, ensure_read_only_sql,
-    package_cache_dir, sha256_hex,
+    CellValue, ColumnInfo, ConnProfile, CoreError, DatabaseSchemaInfo, DbUserInfo, EngineKind,
+    ForeignKeyInfo, IndexInfo, MarketplacePackage, PackageManifest, QueryResult, ReleaseManifest,
+    TableInfo, ensure_read_only_sql, package_cache_dir, sha256_hex,
 };
 use mysql_async::prelude::Queryable as _;
 use redis::AsyncCommands as _;
@@ -103,6 +103,8 @@ impl DriverHub {
                         kind: r.get(2).map(CellValue::display).unwrap_or_else(|| "table".into()),
                         row_estimate: None,
                         columns: Vec::new(),
+                        indexes: Vec::new(),
+                        foreign_keys: Vec::new(),
                     })
                     .collect())
             }
@@ -117,10 +119,52 @@ impl DriverHub {
                         kind: "key".to_string(),
                         row_estimate: None,
                         columns: Vec::new(),
+                        indexes: Vec::new(),
+                        foreign_keys: Vec::new(),
                     })
                     .collect())
             }
             EngineKind::HttpApi => Ok(Vec::new()),
+        }
+    }
+
+    pub fn inspect_schema(&self, profile: &ConnProfile) -> Result<DatabaseSchemaInfo, CoreError> {
+        match profile.engine {
+            EngineKind::Sqlite => sqlite_inspect_schema(&profile.file_path),
+            EngineKind::Postgres => {
+                let p = profile.clone();
+                self.rt.block_on(pg_inspect_schema(&p))
+            }
+            EngineKind::Mysql => {
+                let p = profile.clone();
+                self.rt.block_on(mysql_inspect_schema(&p))
+            }
+            _ => {
+                let objects = self.list_tables(profile)?;
+                let mut tables = Vec::new();
+                let mut views = Vec::new();
+                for o in objects {
+                    if o.kind.to_ascii_lowercase().contains("view") {
+                        views.push(o);
+                    } else {
+                        tables.push(o);
+                    }
+                }
+                Ok(DatabaseSchemaInfo {
+                    tables,
+                    views,
+                    triggers: Vec::new(),
+                    users: vec![DbUserInfo {
+                        name: if profile.username.is_empty() { "default".into() } else { profile.username.clone() },
+                        role: profile.engine.label().into(),
+                        detail: profile.endpoint_label(),
+                    }],
+                    props: vec![
+                        ("Engine".into(), profile.engine.label().into()),
+                        ("Endpoint".into(), profile.endpoint_label()),
+                    ],
+                })
+            }
         }
     }
 
@@ -270,9 +314,252 @@ fn sqlite_list_tables(path: &str) -> Result<Vec<TableInfo>, CoreError> {
             kind,
             row_estimate: row_est,
             columns,
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
         });
     }
     Ok(tables)
+}
+
+fn sqlite_inspect_schema(path: &str) -> Result<DatabaseSchemaInfo, CoreError> {
+    let conn = rusqlite::Connection::open(path).map_err(|e| CoreError::Connection(e.to_string()))?;
+    let mut stmt = conn
+        .prepare("SELECT name, type FROM sqlite_master WHERE type IN ('table','view') AND name NOT LIKE 'sqlite_%' ORDER BY type, name")
+        .map_err(|e| CoreError::Query(e.to_string()))?;
+    let pairs: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map_err(|e| CoreError::Query(e.to_string()))?
+        .filter_map(Result::ok)
+        .collect();
+
+    let mut tables = Vec::new();
+    let mut views = Vec::new();
+    for (name, kind) in pairs {
+        let escaped = name.replace('"', "\"\"");
+        let columns: Vec<ColumnInfo> = conn
+            .prepare(&format!("PRAGMA table_info(\"{escaped}\")"))
+            .and_then(|mut s| {
+                Ok(s.query_map([], |r| {
+                    Ok(ColumnInfo {
+                        name: r.get(1)?,
+                        data_type: r.get::<_, String>(2).unwrap_or_else(|_| "ANY".into()),
+                        nullable: r.get::<_, i64>(3).unwrap_or(0) == 0,
+                        primary_key: r.get::<_, i64>(5).unwrap_or(0) > 0,
+                    })
+                })?
+                .filter_map(Result::ok)
+                .collect())
+            })
+            .unwrap_or_default();
+
+        let mut indexes = Vec::new();
+        if let Ok(mut istmt) = conn.prepare(&format!("PRAGMA index_list(\"{escaped}\")")) {
+            let idx_rows: Vec<(String, bool)> = istmt
+                .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(2).unwrap_or(0) > 0)))
+                .map(|it| it.filter_map(Result::ok).collect())
+                .unwrap_or_default();
+            for (iname, unique) in idx_rows {
+                let icols: Vec<String> = conn
+                    .prepare(&format!("PRAGMA index_info(\"{}\")", iname.replace('"', "\"\"")))
+                    .and_then(|mut cs| {
+                        let mut terms: Vec<(i64, String)> = cs
+                            .query_map([], |r| {
+                                let seq: i64 = r.get(0)?;
+                                let col_name: Option<String> = r.get(2)?;
+                                Ok((seq, col_name.unwrap_or_else(|| format!("<expr #{}>", seq + 1))))
+                            })?
+                            .filter_map(Result::ok)
+                            .collect();
+                        terms.sort_by_key(|(seq, _)| *seq);
+                        Ok(terms.into_iter().map(|(_, label)| label).collect())
+                    })
+                    .unwrap_or_default();
+                indexes.push(IndexInfo { name: iname, unique, columns: icols });
+            }
+        }
+
+        let foreign_keys: Vec<ForeignKeyInfo> = conn
+            .prepare(&format!("PRAGMA foreign_key_list(\"{escaped}\")"))
+            .and_then(|mut fstmt| {
+                Ok(fstmt
+                    .query_map([], |r| {
+                        let seq: i64 = r.get(1)?;
+                        let ref_table: String = r.get(2)?;
+                        let column: String = r.get(3)?;
+                        let ref_col_opt: Option<String> = r.get(4)?;
+                        Ok((seq, ref_table, column, ref_col_opt))
+                    })?
+                    .filter_map(Result::ok)
+                    .map(|(seq, ref_table, column, ref_col_opt)| {
+                        let ref_column = ref_col_opt.unwrap_or_else(|| {
+                            let ref_esc = ref_table.replace('"', "\"\"");
+                            let pk_cols: Vec<(i64, String)> = conn
+                                .prepare(&format!("PRAGMA table_info(\"{ref_esc}\")"))
+                                .and_then(|mut ps| {
+                                    Ok(ps
+                                        .query_map([], |pr| {
+                                            let cname: String = pr.get(1)?;
+                                            let pk_ord: i64 = pr.get(5).unwrap_or(0);
+                                            Ok((pk_ord, cname))
+                                        })?
+                                        .filter_map(Result::ok)
+                                        .filter(|(pk_ord, _)| *pk_ord > 0)
+                                        .collect())
+                                })
+                                .unwrap_or_default();
+                            let mut sorted = pk_cols;
+                            sorted.sort_by_key(|(ord, _)| *ord);
+                            sorted
+                                .get(seq as usize)
+                                .or_else(|| sorted.first())
+                                .map(|(_, c)| c.clone())
+                                .unwrap_or_else(|| "(pk)".to_string())
+                        });
+                        ForeignKeyInfo { ref_table, column, ref_column }
+                    })
+                    .collect())
+            })
+            .unwrap_or_default();
+
+        let row_estimate = if kind == "table" {
+            conn.query_row(&format!("SELECT COUNT(*) FROM \"{escaped}\""), [], |r| r.get(0)).ok()
+        } else {
+            None
+        };
+        let info = TableInfo {
+            schema: "main".to_string(),
+            name,
+            kind: kind.clone(),
+            row_estimate,
+            columns,
+            indexes,
+            foreign_keys,
+        };
+        if kind == "view" {
+            views.push(info);
+        } else {
+            tables.push(info);
+        }
+    }
+
+    let triggers: Vec<(String, String)> = conn
+        .prepare("SELECT name, tbl_name FROM sqlite_master WHERE type = 'trigger' ORDER BY name")
+        .and_then(|mut s| {
+            Ok(s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .filter_map(Result::ok)
+                .collect())
+        })
+        .unwrap_or_default();
+
+    let journal: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0)).unwrap_or_else(|_| "unknown".into());
+    let page_size: i64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap_or(0);
+    let encoding: String = conn.query_row("PRAGMA encoding", [], |r| r.get(0)).unwrap_or_else(|_| "UTF-8".into());
+    let fk_on: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0)).unwrap_or(0);
+    let file_size = std::fs::metadata(path).map(|m| format!("{:.1} KB", m.len() as f64 / 1024.0)).unwrap_or_else(|_| "—".into());
+
+    Ok(DatabaseSchemaInfo {
+        tables,
+        views,
+        triggers,
+        users: vec![DbUserInfo {
+            name: "local-file-owner".into(),
+            role: "Read/Write".into(),
+            detail: "SQLite uses OS filesystem permissions".into(),
+        }],
+        props: vec![
+            ("File Size".into(), file_size),
+            ("Journal Mode".into(), journal),
+            ("Page Size".into(), format!("{page_size} B")),
+            ("Encoding".into(), encoding),
+            ("Foreign Keys".into(), if fk_on > 0 { "ON".into() } else { "OFF".into() }),
+        ],
+    })
+}
+
+async fn pg_inspect_schema(profile: &ConnProfile) -> Result<DatabaseSchemaInfo, CoreError> {
+    let client = pg_connect(profile).await?;
+    let all = pg_list_tables_on(&client).await?;
+    let mut tables = Vec::new();
+    let mut views = Vec::new();
+    for item in all {
+        if item.kind.contains("view") {
+            views.push(item);
+        } else {
+            tables.push(item);
+        }
+    }
+    let triggers = client
+        .query("SELECT trigger_name, event_object_table FROM information_schema.triggers ORDER BY trigger_name LIMIT 200", &[])
+        .await
+        .map(|rows| rows.into_iter().map(|r| (r.get(0), r.get(1))).collect())
+        .unwrap_or_default();
+    let users = client
+        .query("SELECT rolname, rolsuper, rolcanlogin FROM pg_roles ORDER BY rolname LIMIT 100", &[])
+        .await
+        .map(|rows| {
+            rows.into_iter()
+                .map(|r| {
+                    let superuser: bool = r.get(1);
+                    let login: bool = r.get(2);
+                    DbUserInfo {
+                        name: r.get(0),
+                        role: if superuser { "superuser".into() } else { "role".into() },
+                        detail: if login { "LOGIN".into() } else { "NOLOGIN".into() },
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let version: String = client
+        .query_one("SELECT current_setting('server_version')", &[])
+        .await
+        .map(|r| r.get(0))
+        .unwrap_or_else(|_| "unknown".into());
+    Ok(DatabaseSchemaInfo {
+        tables,
+        views,
+        triggers,
+        users,
+        props: vec![
+            ("Server Version".into(), version),
+            ("Database".into(), profile.database.clone()),
+            ("TLS".into(), if profile.use_tls { "ON".into() } else { "OFF".into() }),
+        ],
+    })
+}
+
+async fn mysql_inspect_schema(profile: &ConnProfile) -> Result<DatabaseSchemaInfo, CoreError> {
+    let mut conn = mysql_conn(profile).await?;
+    let all = mysql_list_tables_on(&mut conn).await?;
+    let mut tables = Vec::new();
+    let mut views = Vec::new();
+    for item in all {
+        if item.kind.contains("view") {
+            views.push(item);
+        } else {
+            tables.push(item);
+        }
+    }
+    let triggers: Vec<(String, String)> = conn
+        .query("SELECT TRIGGER_NAME, EVENT_OBJECT_TABLE FROM information_schema.TRIGGERS ORDER BY TRIGGER_NAME LIMIT 200")
+        .await
+        .unwrap_or_default();
+    let users: Vec<DbUserInfo> = conn
+        .query::<(String, String), _>("SELECT DISTINCT GRANTEE, PRIVILEGE_TYPE FROM information_schema.USER_PRIVILEGES LIMIT 100")
+        .await
+        .map(|rows| rows.into_iter().map(|(g, p)| DbUserInfo { name: g, role: "privilege".into(), detail: p }).collect())
+        .unwrap_or_default();
+    let ver: Option<String> = conn.query_first("SELECT VERSION()").await.unwrap_or(None);
+    Ok(DatabaseSchemaInfo {
+        tables,
+        views,
+        triggers,
+        users,
+        props: vec![
+            ("Server Version".into(), ver.unwrap_or_else(|| "unknown".into())),
+            ("Host".into(), profile.endpoint_label()),
+        ],
+    })
 }
 
 fn sqlite_query(path: &str, sql: &str) -> Result<QueryResult, CoreError> {
@@ -371,8 +658,7 @@ async fn pg_connect(profile: &ConnProfile) -> Result<tokio_postgres::Client, Cor
     }
 }
 
-async fn pg_list_tables(profile: &ConnProfile) -> Result<Vec<TableInfo>, CoreError> {
-    let client = pg_connect(profile).await?;
+async fn pg_list_tables_on(client: &tokio_postgres::Client) -> Result<Vec<TableInfo>, CoreError> {
     let rows = client
         .query(
             "SELECT table_schema, table_name, table_type FROM information_schema.tables WHERE table_schema NOT IN ('pg_catalog','information_schema') ORDER BY table_schema, table_name",
@@ -388,8 +674,15 @@ async fn pg_list_tables(profile: &ConnProfile) -> Result<Vec<TableInfo>, CoreErr
             kind: r.get::<_, String>(2).to_ascii_lowercase(),
             row_estimate: None,
             columns: Vec::new(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
         })
         .collect())
+}
+
+async fn pg_list_tables(profile: &ConnProfile) -> Result<Vec<TableInfo>, CoreError> {
+    let client = pg_connect(profile).await?;
+    pg_list_tables_on(&client).await
 }
 
 async fn pg_query(profile: &ConnProfile, sql: &str) -> Result<QueryResult, CoreError> {
@@ -448,8 +741,7 @@ async fn mysql_conn(profile: &ConnProfile) -> Result<mysql_async::Conn, CoreErro
         .map_err(|e| CoreError::Connection(e.to_string()))
 }
 
-async fn mysql_list_tables(profile: &ConnProfile) -> Result<Vec<TableInfo>, CoreError> {
-    let mut conn = mysql_conn(profile).await?;
+async fn mysql_list_tables_on(conn: &mut mysql_async::Conn) -> Result<Vec<TableInfo>, CoreError> {
     let rows: Vec<(String, String, String)> = conn
         .query("SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES WHERE TABLE_SCHEMA NOT IN ('information_schema','performance_schema','mysql','sys') ORDER BY TABLE_SCHEMA, TABLE_NAME")
         .await
@@ -462,8 +754,15 @@ async fn mysql_list_tables(profile: &ConnProfile) -> Result<Vec<TableInfo>, Core
             kind: k.to_ascii_lowercase(),
             row_estimate: None,
             columns: Vec::new(),
+            indexes: Vec::new(),
+            foreign_keys: Vec::new(),
         })
         .collect())
+}
+
+async fn mysql_list_tables(profile: &ConnProfile) -> Result<Vec<TableInfo>, CoreError> {
+    let mut conn = mysql_conn(profile).await?;
+    mysql_list_tables_on(&mut conn).await
 }
 
 async fn mysql_query(profile: &ConnProfile, sql: &str) -> Result<QueryResult, CoreError> {

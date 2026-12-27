@@ -26,6 +26,8 @@ pub enum WorkbenchActionEvent {
     OpenNewConnection { initial_driver_id: Option<String> },
     OpenApiClient,
     OpenMcpTab,
+    OpenTerminal,
+    OpenCustomizeLayout,
     OpenPackageDetail(PackageManifest),
     OpenExtensionWorkbench(PackageManifest),
     OpenSettings { section: Option<String> },
@@ -84,22 +86,43 @@ impl Panel for WelcomePanel {
 
 impl Render for WelcomePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (prefs, installed, counts) = {
+        let (prefs, installed, counts, radius, ring_px, gap_px, gapped, focused) = {
             let st = self.store.read(cx);
-            (st.prefs.clone(), st.registry.packages.clone(), st.registry.counts())
+            (
+                st.prefs.clone(),
+                st.registry.packages.clone(),
+                st.registry.counts(),
+                st.prefs.radius_px,
+                st.prefs.focus_ring_px,
+                st.prefs.dock_gap_px,
+                st.prefs.gapped_mode,
+                st.focused_pane == "center",
+            )
         };
         let bg = cx.theme().background;
         let card = cx.theme().secondary;
-        let border = cx.theme().border;
+        let border = if focused && ring_px > 0.0 { cx.theme().ring } else { cx.theme().border };
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let accent = cx.theme().primary;
 
+        div()
+            .size_full()
+            .when(gapped, |el| el.p(px(gap_px * 0.5)))
+            .bg(bg)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.store.update(cx, |st, _| st.focused_pane = "center".into());
+                cx.notify();
+            }))
+            .child(
         v_flex()
             .id("welcome-scroll")
             .size_full()
             .overflow_y_scroll()
-            .bg(bg)
+            .bg(card)
+            .rounded(px(radius))
+            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
+            .border_color(border)
             .p_8()
             .gap_6()
             .child(
@@ -158,6 +181,20 @@ impl Render for WelcomePanel {
                                     .label("Settings")
                                     .ghost()
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSettings { section: None }))),
+                            )
+                            .child(
+                                Button::new("wl-term")
+                                    .icon(LucideIcon::SquareTerminal)
+                                    .label("Open Terminal")
+                                    .ghost()
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTerminal))),
+                            )
+                            .child(
+                                Button::new("wl-cust")
+                                    .icon(LucideIcon::SlidersHorizontal)
+                                    .label("Customize Layout")
+                                    .ghost()
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenCustomizeLayout))),
                             ),
                     ),
             )
@@ -271,7 +308,7 @@ impl Render for WelcomePanel {
                                     })),
                             ),
                     ),
-            )
+            ))
     }
 }
 
@@ -416,7 +453,7 @@ impl TableBrowserPanel {
                 self.status = format!("{} rows · {} ms · page {}", data.rows.len(), data.elapsed_ms, self.page + 1);
                 let json_pretty = data.to_json_pretty();
                 self.store.update(cx, |st, cx| {
-                    st.record_query_summary(&data);
+                    st.record_query_summary(&self.conn_id, &data);
                     cx.notify();
                 });
                 self.table_state.update(cx, |tbl, cx| {
@@ -458,12 +495,31 @@ impl Panel for TableBrowserPanel {
 
 impl Render for TableBrowserPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (focused, radius, ring_px, gap_px, gapped) = {
+            let st = self.store.read(cx);
+            (st.focused_pane == "center", st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode)
+        };
         let border = cx.theme().border;
+        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
         let muted = cx.theme().muted_foreground;
-        let bar_bg = cx.theme().secondary;
+        let bar_bg = cx.theme().tab_bar;
 
+        div()
+            .size_full()
+            .when(gapped, |el| el.p(px(gap_px * 0.5)))
+            .bg(cx.theme().background)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.store.update(cx, |st, _| st.focused_pane = "center".into());
+                cx.notify();
+            }))
+            .child(
         v_flex()
             .size_full()
+            .bg(cx.theme().secondary)
+            .rounded(px(radius))
+            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
+            .border_color(frame_border)
+            .overflow_hidden()
             .child(
                 h_flex()
                     .px_2()
@@ -624,7 +680,7 @@ impl Render for TableBrowserPanel {
                 } else {
                     DataTable::new(&self.table_state).stripe(true).bordered(true).into_any_element()
                 }),
-            )
+            ))
     }
 }
 
@@ -703,7 +759,7 @@ impl SqlConsolePanel {
                 self.status = format!("{} rows · {} ms", data.rows.len(), data.elapsed_ms);
                 let json_pretty = data.to_json_pretty();
                 self.store.update(cx, |st, cx| {
-                    st.record_query_summary(&data);
+                    st.record_query_summary(&profile.id, &data);
                     cx.notify();
                 });
                 self.table_state.update(cx, |t, cx| {
@@ -744,12 +800,40 @@ impl Panel for SqlConsolePanel {
 
 impl Render for SqlConsolePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_name = self.store.read(cx).active_connection().map(|c| c.name.clone()).unwrap_or_else(|| "None".into());
+        let (active_name, focused, radius, ring_px, gap_px, gapped, nested_gapped, nested_gap_px) = {
+            let st = self.store.read(cx);
+            (
+                st.active_connection().map(|c| c.name.clone()).unwrap_or_else(|| "None".into()),
+                st.focused_pane == "center",
+                st.prefs.radius_px,
+                st.prefs.focus_ring_px,
+                st.prefs.dock_gap_px,
+                st.prefs.gapped_mode,
+                st.prefs.nested_gapped_mode,
+                st.prefs.dock_nested_gap_px,
+            )
+        };
         let border = cx.theme().border;
+        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
         let muted = cx.theme().muted_foreground;
+        let inner_pad = if nested_gapped { nested_gap_px } else { 0.0 };
 
+        div()
+            .size_full()
+            .when(gapped, |el| el.p(px(gap_px * 0.5)))
+            .bg(cx.theme().background)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.store.update(cx, |st, _| st.focused_pane = "center".into());
+                cx.notify();
+            }))
+            .child(
         v_flex()
             .size_full()
+            .bg(cx.theme().secondary)
+            .rounded(px(radius))
+            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
+            .border_color(frame_border)
+            .overflow_hidden()
             .child(
                 h_flex()
                     .px_2()
@@ -757,7 +841,7 @@ impl Render for SqlConsolePanel {
                     .gap_2()
                     .border_b_1()
                     .border_color(border)
-                    .bg(cx.theme().secondary)
+                    .bg(cx.theme().tab_bar)
                     .items_center()
                     .justify_between()
                     .child(
@@ -809,23 +893,33 @@ impl Render for SqlConsolePanel {
                     ),
             )
             .child(
-                div().flex_1().min_h_0().child(
+                div().flex_1().min_h_0().when(nested_gapped, |el| el.p(px(inner_pad))).bg(cx.theme().background).child(
                     v_resizable("sql-split")
                         .child(
                             resizable_panel()
                                 .size(px(210.))
                                 .size_range(px(90.)..px(600.))
-                                .child(Editor::new(&self.editor).bordered(false)),
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .when(nested_gapped, |el| el.pb(px(inner_pad * 0.5)))
+                                        .child(div().size_full().bg(cx.theme().secondary).when(nested_gapped, |el| el.rounded(px((radius - 2.0).max(0.0))).border_1().border_color(border).overflow_hidden()).child(Editor::new(&self.editor).bordered(false))),
+                                ),
                         )
                         .child(
-                            resizable_panel().child(if self.json_mode {
-                                Editor::new(&self.json_editor).readonly(true).bordered(false).into_any_element()
-                            } else {
-                                DataTable::new(&self.table_state).stripe(true).bordered(true).into_any_element()
-                            }),
+                            resizable_panel().child(
+                                div()
+                                    .size_full()
+                                    .when(nested_gapped, |el| el.pt(px(inner_pad * 0.5)))
+                                    .child(div().size_full().bg(cx.theme().secondary).when(nested_gapped, |el| el.rounded(px((radius - 2.0).max(0.0))).border_1().border_color(border).overflow_hidden()).child(if self.json_mode {
+                                        Editor::new(&self.json_editor).readonly(true).bordered(false).into_any_element()
+                                    } else {
+                                        DataTable::new(&self.table_state).stripe(true).bordered(true).into_any_element()
+                                    })),
+                            ),
                         ),
                 ),
-            )
+            ))
     }
 }
 
@@ -930,23 +1024,49 @@ impl Panel for ApiClientPanel {
 
 impl Render for ApiClientPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (has_driver, http_manifest) = {
+        let (has_driver, http_manifest, focused, radius, ring_px, gap_px, gapped, nested_gapped, nested_gap_px) = {
             let st = self.store.read(cx);
-            (st.registry.is_enabled("driver-http-rest"), st.find_catalog_manifest("driver-http-rest"))
+            (
+                st.registry.is_enabled("driver-http-rest"),
+                st.find_catalog_manifest("driver-http-rest"),
+                st.focused_pane == "center",
+                st.prefs.radius_px,
+                st.prefs.focus_ring_px,
+                st.prefs.dock_gap_px,
+                st.prefs.gapped_mode,
+                st.prefs.nested_gapped_mode,
+                st.prefs.dock_nested_gap_px,
+            )
         };
         let border = cx.theme().border;
+        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
         let muted = cx.theme().muted_foreground;
         let warn = cx.theme().warning;
+        let inner_pad = if nested_gapped { nested_gap_px } else { 0.0 };
 
+        div()
+            .size_full()
+            .when(gapped, |el| el.p(px(gap_px * 0.5)))
+            .bg(cx.theme().background)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.store.update(cx, |st, _| st.focused_pane = "center".into());
+                cx.notify();
+            }))
+            .child(
         v_flex()
             .size_full()
+            .bg(cx.theme().secondary)
+            .rounded(px(radius))
+            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
+            .border_color(frame_border)
+            .overflow_hidden()
             .when(!has_driver, |el| {
                 el.child(
                     h_flex()
                         .px_3()
                         .py_2()
                         .gap_2()
-                        .bg(cx.theme().secondary)
+                        .bg(cx.theme().tab_bar)
                         .border_b_1()
                         .border_color(warn)
                         .items_center()
@@ -976,7 +1096,7 @@ impl Render for ApiClientPanel {
                 h_flex()
                     .p_2()
                     .gap_2()
-                    .bg(cx.theme().secondary)
+                    .bg(cx.theme().tab_bar)
                     .border_b_1()
                     .border_color(border)
                     .child(
@@ -1007,12 +1127,26 @@ impl Render for ApiClientPanel {
                     .child(div().text_xs().text_color(muted).child(self.status.clone())),
             )
             .child(
-                div().flex_1().min_h_0().child(
+                div().flex_1().min_h_0().when(nested_gapped, |el| el.p(px(inner_pad))).bg(cx.theme().background).child(
                     v_resizable("api-split")
-                        .child(resizable_panel().size(px(140.)).child(Editor::new(&self.body_editor).bordered(false)))
-                        .child(resizable_panel().child(Editor::new(&self.response_editor).readonly(true).bordered(false))),
+                        .child(
+                            resizable_panel().size(px(140.)).child(
+                                div()
+                                    .size_full()
+                                    .when(nested_gapped, |el| el.pb(px(inner_pad * 0.5)))
+                                    .child(div().size_full().bg(cx.theme().secondary).when(nested_gapped, |el| el.rounded(px((radius - 2.0).max(0.0))).border_1().border_color(border).overflow_hidden()).child(Editor::new(&self.body_editor).bordered(false))),
+                            ),
+                        )
+                        .child(
+                            resizable_panel().child(
+                                div()
+                                    .size_full()
+                                    .when(nested_gapped, |el| el.pt(px(inner_pad * 0.5)))
+                                    .child(div().size_full().bg(cx.theme().secondary).when(nested_gapped, |el| el.rounded(px((radius - 2.0).max(0.0))).border_1().border_color(border).overflow_hidden()).child(Editor::new(&self.response_editor).readonly(true).bordered(false))),
+                            ),
+                        ),
                 ),
-            )
+            ))
     }
 }
 
@@ -1077,14 +1211,34 @@ impl Panel for InspectorPanel {
 
 impl Render for InspectorPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (focused, radius, ring_px, gap_px, gapped) = {
+            let st = self.store.read(cx);
+            (st.focused_pane == "right", st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode)
+        };
         let border = cx.theme().border;
+        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
         let muted = cx.theme().muted_foreground;
+        div()
+            .size_full()
+            .when(gapped, |el| el.p(px(gap_px * 0.5)))
+            .bg(cx.theme().background)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.store.update(cx, |st, _| st.focused_pane = "right".into());
+                cx.notify();
+            }))
+            .child(
         v_flex()
             .size_full()
+            .bg(cx.theme().secondary)
+            .rounded(px(radius))
+            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
+            .border_color(frame_border)
+            .overflow_hidden()
             .child(
                 h_flex()
                     .px_2()
                     .py_1p5()
+                    .bg(cx.theme().tab_bar)
                     .border_b_1()
                     .border_color(border)
                     .items_center()
@@ -1101,7 +1255,7 @@ impl Render for InspectorPanel {
                             })),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).readonly(true).bordered(false)))
+            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).readonly(true).bordered(false))))
     }
 }
 
@@ -1151,14 +1305,35 @@ impl Panel for OutputPanel {
 
 impl Render for OutputPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (focused, radius, ring_px, gap_px, gapped) = {
+            let st = self.store.read(cx);
+            (st.focused_pane == "bottom", st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode)
+        };
+        let border = cx.theme().border;
+        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
+        div()
+            .size_full()
+            .when(gapped, |el| el.p(px(gap_px * 0.5)))
+            .bg(cx.theme().background)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.store.update(cx, |st, _| st.focused_pane = "bottom".into());
+                cx.notify();
+            }))
+            .child(
         v_flex()
             .size_full()
+            .bg(cx.theme().secondary)
+            .rounded(px(radius))
+            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
+            .border_color(frame_border)
+            .overflow_hidden()
             .child(
                 h_flex()
                     .px_2()
                     .py_1()
+                    .bg(cx.theme().tab_bar)
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(border)
                     .justify_end()
                     .gap_1()
                     .child(
@@ -1183,7 +1358,7 @@ impl Render for OutputPanel {
                             })),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).readonly(true).bordered(false)))
+            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).readonly(true).bordered(false))))
     }
 }
 
@@ -1229,14 +1404,35 @@ impl Panel for ProblemsPanel {
 
 impl Render for ProblemsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (focused, radius, ring_px, gap_px, gapped) = {
+            let st = self.store.read(cx);
+            (st.focused_pane == "bottom", st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode)
+        };
+        let border = cx.theme().border;
+        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
+        div()
+            .size_full()
+            .when(gapped, |el| el.p(px(gap_px * 0.5)))
+            .bg(cx.theme().background)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.store.update(cx, |st, _| st.focused_pane = "bottom".into());
+                cx.notify();
+            }))
+            .child(
         v_flex()
             .size_full()
+            .bg(cx.theme().secondary)
+            .rounded(px(radius))
+            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
+            .border_color(frame_border)
+            .overflow_hidden()
             .child(
                 h_flex()
                     .px_2()
                     .py_1()
+                    .bg(cx.theme().tab_bar)
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(border)
                     .justify_end()
                     .child(
                         Button::new("prob-clear")
@@ -1250,7 +1446,7 @@ impl Render for ProblemsPanel {
                             })),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).readonly(true).bordered(false)))
+            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).readonly(true).bordered(false))))
     }
 }
 
@@ -1260,11 +1456,13 @@ impl Render for ProblemsPanel {
 
 pub struct McpPanel {
     focus_handle: FocusHandle,
+    store: Entity<WorkbenchStore>,
+    focus_slot: &'static str,
     editor: Entity<EditorState>,
 }
 
 impl McpPanel {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(store: Entity<WorkbenchStore>, focus_slot: &'static str, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let doc = serde_json::to_string_pretty(&serde_json::json!({
             "mcpServers": {
                 "andclient": {
@@ -1280,7 +1478,7 @@ impl McpPanel {
                 .line_number(true)
                 .default_value(doc)
         });
-        Self { focus_handle: cx.focus_handle(), editor }
+        Self { focus_handle: cx.focus_handle(), store, focus_slot, editor }
     }
 }
 
@@ -1301,14 +1499,36 @@ impl Panel for McpPanel {
 
 impl Render for McpPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let slot = self.focus_slot;
+        let (focused, radius, ring_px, gap_px, gapped) = {
+            let st = self.store.read(cx);
+            (st.focused_pane == slot, st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode)
+        };
+        let border = cx.theme().border;
+        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
+        div()
+            .size_full()
+            .when(gapped, |el| el.p(px(gap_px * 0.5)))
+            .bg(cx.theme().background)
+            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
+                this.store.update(cx, |st, _| st.focused_pane = slot.into());
+                cx.notify();
+            }))
+            .child(
         v_flex()
             .size_full()
+            .bg(cx.theme().secondary)
+            .rounded(px(radius))
+            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
+            .border_color(frame_border)
+            .overflow_hidden()
             .child(
                 h_flex()
                     .px_2()
                     .py_1()
+                    .bg(cx.theme().tab_bar)
                     .border_b_1()
-                    .border_color(cx.theme().border)
+                    .border_color(border)
                     .justify_between()
                     .items_center()
                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Built-in MCP JSON-RPC 2.0 stdio server (`andclient mcp serve`)"))
@@ -1323,6 +1543,6 @@ impl Render for McpPanel {
                             })),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).readonly(true).bordered(false)))
+            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).readonly(true).bordered(false))))
     }
 }

@@ -1,10 +1,12 @@
-//! Adjacent Primary Side Bar panel rendered strictly from the active Activity Bar container.
-//! Hosts Workspace Explorer, Global Search, Extensions & Marketplace, and dynamic extension/driver views.
+//! Adjacent Primary Side Bar rendered inside a rounded floating card with focus ring.
+//! Includes full hierarchical Databases tree (play/pause/close sessions, schemas, tables,
+//! columns, indexes, foreign keys, views, triggers, users & roles, DB properties),
+//! colorful Extensions list, Global Search, and dynamic extension views.
 
-use crate::icons::resolve_icon;
+use crate::icons::{engine_badge, package_tint, resolve_icon};
 use crate::panels::{WorkbenchActionEvent, tab_title_with_icon};
-use crate::state::WorkbenchStore;
-use andclient_core::{EngineKind, PackageKind, PackageManifest};
+use crate::state::{InspectorPayload, WorkbenchStore};
+use andclient_core::{PackageManifest, SessionState};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::dock::{Panel as BasePanel, PanelEvent};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -23,7 +25,7 @@ pub struct PrimarySideBarPanel {
     db_filter_input: Entity<InputState>,
     search_query: String,
     ext_query: String,
-    ext_filter: String, // "installed" | "all" | "extension" | "driver" | "theme"
+    ext_filter: String,
     db_filter: String,
     _subs: Vec<Subscription>,
 }
@@ -31,8 +33,8 @@ pub struct PrimarySideBarPanel {
 impl PrimarySideBarPanel {
     pub fn new(store: Entity<WorkbenchStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search objects, commands, packages..."));
-        let ext_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search Extensions, Drivers, Themes..."));
-        let db_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter connections & tables..."));
+        let ext_search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search Extensions in Marketplace"));
+        let db_filter_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter connections & objects..."));
         let _subs = vec![
             cx.subscribe_in(&search_input, window, |this, s, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
@@ -91,9 +93,9 @@ impl PrimarySideBarPanel {
     }
 
     fn render_explorer(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (connections, counts, installed) = {
+        let (connections, counts, installed, total_sess) = {
             let st = self.store.read(cx);
-            (st.connections.clone(), st.registry.counts(), st.registry.packages.clone())
+            (st.connections.clone(), st.registry.counts(), st.registry.packages.clone(), st.total_active_sessions())
         };
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
@@ -109,39 +111,54 @@ impl PrimarySideBarPanel {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().px_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("WORKSPACE"))
+                    .child(div().px_1().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("WORKSPACE"))
                     .child(
-                        h_flex()
-                            .id("sb-open-welcome")
-                            .px_2().py_1().gap_2().rounded_sm().items_center().cursor_pointer()
+                        h_flex().id("sb-exp-term").px_2().py_1().gap_2().rounded_md().items_center().cursor_pointer()
                             .hover(|s| s.bg(hover_bg))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSettings { section: None })))
-                            .child(Icon::new(LucideIcon::Settings).xsmall().text_color(muted))
-                            .child(div().text_xs().text_color(fg).child("Dynamic Settings")),
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTerminal)))
+                            .child(Icon::new(LucideIcon::SquareTerminal).xsmall().text_color(Hsla::from(rgba(0xfbbf24ff))))
+                            .child(div().text_xs().text_color(fg).child("Open Terminal")),
                     )
                     .child(
-                        h_flex()
-                            .id("sb-open-ext")
-                            .px_2().py_1().gap_2().rounded_sm().items_center().cursor_pointer()
+                        h_flex().id("sb-exp-sql").px_2().py_1().gap_2().rounded_md().items_center().cursor_pointer()
+                            .hover(|s| s.bg(hover_bg))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSqlConsole)))
+                            .child(Icon::new(LucideIcon::CodeXml).xsmall().text_color(Hsla::from(rgba(0x60a5faff))))
+                            .child(div().text_xs().text_color(fg).child("New SQL Console")),
+                    )
+                    .child(
+                        h_flex().id("sb-exp-cust").px_2().py_1().gap_2().rounded_md().items_center().cursor_pointer()
+                            .hover(|s| s.bg(hover_bg))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenCustomizeLayout)))
+                            .child(Icon::new(LucideIcon::SlidersHorizontal).xsmall().text_color(Hsla::from(rgba(0xc084fcff))))
+                            .child(div().text_xs().text_color(fg).child("Customize Layout & Look")),
+                    )
+                    .child(
+                        h_flex().id("sb-exp-ext").px_2().py_1().gap_2().rounded_md().items_center().cursor_pointer()
                             .hover(|s| s.bg(hover_bg))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".into()))))
-                            .child(Icon::new(LucideIcon::Blocks).xsmall().text_color(muted))
-                            .child(div().text_xs().text_color(fg).child(format!("Extensions ({} ext · {} drv · {} theme)", counts.0, counts.1, counts.2))),
+                            .child(Icon::new(LucideIcon::Blocks).xsmall().text_color(Hsla::from(rgba(0x34d399ff))))
+                            .child(div().text_xs().text_color(fg).child(format!("Extensions ({} ext · {} drv · {} thm)", counts.0, counts.1, counts.2))),
                     ),
             )
             .child(div().h(px(1.)).bg(border))
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().px_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(format!("SAVED CONNECTIONS ({})", connections.len())))
+                    .child(
+                        h_flex().px_1().justify_between().items_center()
+                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child(format!("CONNECTIONS ({})", connections.len())))
+                            .child(div().px_1p5().py_0p5().rounded_sm().bg(Hsla::from(rgba(0x4ade8026))).text_xs().text_color(Hsla::from(rgba(0x4ade80ff))).child(format!("{total_sess} active"))),
+                    )
                     .children(connections.into_iter().map(|c| {
+                        let (tag, tag_fg, tag_bg) = engine_badge(c.engine);
                         let cid = c.id.clone();
                         h_flex()
                             .id(SharedString::from(format!("sb-exp-c-{cid}")))
-                            .px_2().py_1().gap_2().rounded_sm().items_center().cursor_pointer()
+                            .px_2().py_1().gap_2().rounded_md().items_center().cursor_pointer()
                             .hover(|s| s.bg(hover_bg))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("dbclient-explorer".into()))))
-                            .child(Icon::new(LucideIcon::Database).xsmall().text_color(cx.theme().primary))
+                            .child(div().px_1().py_0p5().rounded_sm().bg(tag_bg).text_xs().font_weight(FontWeight::BOLD).text_color(tag_fg).child(tag))
                             .child(div().text_xs().text_color(fg).truncate().child(c.name))
                     })),
             )
@@ -149,20 +166,21 @@ impl PrimarySideBarPanel {
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().px_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("ACTIVE PACKAGES"))
+                    .child(div().px_1().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("ACTIVE PACKAGES"))
                     .children(installed.into_iter().map(|p| {
                         let m = p.manifest.clone();
                         let m_id = m.id.clone();
                         let m_icon = resolve_icon(m.display_icon());
                         let m_name = m.name.clone();
+                        let (tint_fg, _) = package_tint(m.kind, &m.id);
                         h_flex()
                             .id(SharedString::from(format!("sb-exp-p-{m_id}")))
-                            .px_2().py_1().gap_2().rounded_sm().items_center().cursor_pointer()
+                            .px_2().py_1().gap_2().rounded_md().items_center().cursor_pointer()
                             .hover(|s| s.bg(hover_bg))
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenPackageDetail(m.clone()))))
-                            .child(Icon::new(m_icon).xsmall().text_color(muted))
+                            .child(Icon::new(m_icon).xsmall().text_color(tint_fg))
                             .child(div().text_xs().text_color(fg).truncate().flex_1().child(m_name))
-                            .child(div().text_xs().text_color(muted).child(if p.enabled { "on" } else { "off" }))
+                            .child(div().text_xs().text_color(if p.enabled { Hsla::from(rgba(0x4ade80ff)) } else { muted }).child(if p.enabled { "on" } else { "off" }))
                     })),
             )
             .into_any_element()
@@ -198,7 +216,7 @@ impl PrimarySideBarPanel {
             .collect();
         let matched_pkgs: Vec<_> = catalog
             .into_iter()
-            .filter(|p| !q.is_empty() && (p.name.to_ascii_lowercase().contains(&q) || p.id.to_ascii_lowercase().contains(&q) || p.description.to_ascii_lowercase().contains(&q)))
+            .filter(|p| !q.is_empty() && (p.name.to_ascii_lowercase().contains(&q) || p.id.to_ascii_lowercase().contains(&q)))
             .take(10)
             .collect();
 
@@ -211,53 +229,156 @@ impl PrimarySideBarPanel {
                     .flex_1()
                     .id("sb-search-scroll")
                     .overflow_y_scroll()
-                    .px_2().pb_3().gap_2()
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("TABLES & OBJECTS"))
+                    .px_2().pb_3().gap_1p5()
+                    .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("TABLES & VIEWS"))
                     .children(matched_tables.into_iter().map(|(cid, cname, schema, tname)| {
-                        let label = format!("{tname}");
+                        let tname_click = tname.clone();
                         h_flex()
                             .id(SharedString::from(format!("srch-t-{cid}-{schema}-{tname}")))
-                            .px_2().py_1().gap_2().rounded_sm().cursor_pointer().items_center()
+                            .px_2().py_1().gap_2().rounded_md().cursor_pointer().items_center()
                             .hover(|s| s.bg(hover_bg))
                             .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(WorkbenchActionEvent::OpenTable { conn_id: cid.clone(), schema: schema.clone(), table: tname.clone() });
+                                cx.emit(WorkbenchActionEvent::OpenTable { conn_id: cid.clone(), schema: schema.clone(), table: tname_click.clone() });
                             }))
-                            .child(Icon::new(LucideIcon::Table2).xsmall().text_color(muted))
-                            .child(div().text_xs().text_color(fg).truncate().flex_1().child(label))
+                            .child(Icon::new(LucideIcon::Table2).xsmall().text_color(Hsla::from(rgba(0x60a5faff))))
+                            .child(div().text_xs().text_color(fg).truncate().flex_1().child(tname))
                             .child(div().text_xs().text_color(muted).truncate().child(cname))
                     }))
-                    .child(div().mt_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("CONTRIBUTED COMMANDS"))
+                    .child(div().mt_2().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("COMMANDS"))
                     .children(matched_cmds.into_iter().map(|c| {
                         let h = c.command.handler.clone();
                         let t = c.command.target.clone();
                         let o = c.owner_id.clone();
                         h_flex()
                             .id(SharedString::from(format!("srch-c-{}", c.command.id)))
-                            .px_2().py_1().gap_2().rounded_sm().cursor_pointer().items_center()
+                            .px_2().py_1().gap_2().rounded_md().cursor_pointer().items_center()
                             .hover(|s| s.bg(hover_bg))
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 cx.emit(WorkbenchActionEvent::RunCommand { handler: h.clone(), target: t.clone(), owner_id: o.clone() });
                             }))
-                            .child(Icon::new(resolve_icon(&c.command.icon)).xsmall().text_color(muted))
+                            .child(Icon::new(resolve_icon(&c.command.icon)).xsmall().text_color(Hsla::from(rgba(0xc084fcff))))
                             .child(div().text_xs().text_color(fg).truncate().child(c.command.title))
                     }))
                     .when(!matched_pkgs.is_empty(), |el| {
-                        el.child(div().mt_2().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child("MARKETPLACE MATCHES"))
+                        el.child(div().mt_2().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("MARKETPLACE"))
                             .children(matched_pkgs.into_iter().map(|m| {
                                 let m_id = m.id.clone();
-                                let m_icon = resolve_icon(m.display_icon());
                                 let m_name = m.name.clone();
+                                let (tfg, _) = package_tint(m.kind, &m.id);
+                                let icon = resolve_icon(m.display_icon());
                                 h_flex()
                                     .id(SharedString::from(format!("srch-p-{m_id}")))
-                                    .px_2().py_1().gap_2().rounded_sm().cursor_pointer().items_center()
+                                    .px_2().py_1().gap_2().rounded_md().cursor_pointer().items_center()
                                     .hover(|s| s.bg(hover_bg))
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.emit(WorkbenchActionEvent::OpenPackageDetail(m.clone()));
                                     }))
-                                    .child(Icon::new(m_icon).xsmall().text_color(cx.theme().primary))
+                                    .child(Icon::new(icon).xsmall().text_color(tfg))
                                     .child(div().text_xs().text_color(fg).truncate().child(m_name))
                             }))
                     }),
+            )
+            .into_any_element()
+    }
+
+    fn render_ext_card(&self, m: PackageManifest, is_installed: bool, is_enabled: bool, cx: &mut Context<Self>) -> AnyElement {
+        let m_detail = m.clone();
+        let m_install = m.clone();
+        let req_ext = m.requires_extension.clone();
+        let req_missing = req_ext.as_deref().is_some_and(|r| !self.store.read(cx).registry.is_enabled(r));
+        let (tint_fg, tint_bg) = package_tint(m.kind, &m.id);
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let warn = cx.theme().warning;
+        let hover_bg = cx.theme().list_active;
+
+        h_flex()
+            .id(SharedString::from(format!("ext-row-{}", m.id)))
+            .p_2()
+            .gap_2p5()
+            .rounded_md()
+            .border_1()
+            .border_color(Hsla::from(rgba(0x43465588)))
+            .bg(cx.theme().background)
+            .items_start()
+            .cursor_pointer()
+            .hover(|s| s.bg(hover_bg).border_color(border))
+            .on_click(cx.listener(move |_, _, _, cx| {
+                cx.emit(WorkbenchActionEvent::OpenPackageDetail(m_detail.clone()));
+            }))
+            .child(
+                div()
+                    .size(px(34.))
+                    .rounded_md()
+                    .bg(tint_bg)
+                    .border_1()
+                    .border_color(tint_fg.opacity(0.35))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(Icon::new(resolve_icon(m.display_icon())).small().text_color(tint_fg)),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_0p5()
+                    .child(
+                        h_flex()
+                            .gap_1()
+                            .items_center()
+                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(fg).truncate().child(m.name.clone()))
+                            .when(m.verified, |el| el.child(Icon::new(LucideIcon::BadgeCheck).xsmall().text_color(Hsla::from(rgba(0x38bdf8ff))))),
+                    )
+                    .child(div().text_xs().text_color(muted).truncate().child(m.description.clone()))
+                    .child(
+                        h_flex()
+                            .pt_1()
+                            .justify_between()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                h_flex().gap_1().items_center().min_w_0()
+                                    .child(div().text_xs().text_color(tint_fg).child(m.kind.label()))
+                                    .when_some(req_ext.clone(), |el, _| {
+                                        el.child(div().text_xs().text_color(if req_missing { warn } else { muted }).child(if req_missing { "· req!" } else { "· linked" }))
+                                    }),
+                            )
+                            .child(
+                                h_flex()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                    .when(!is_installed, |el| {
+                                        el.child(
+                                            Button::new(SharedString::from(format!("ext-inst-{}", m.id)))
+                                                .label("Install")
+                                                .primary()
+                                                .xsmall()
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(WorkbenchActionEvent::InstallPackage(m_install.clone()));
+                                                })),
+                                        )
+                                    })
+                                    .when(is_installed, |el| {
+                                        let id_tog = m.id.clone();
+                                        el.child(
+                                            Button::new(SharedString::from(format!("ext-tog-{}", m.id)))
+                                                .icon(if is_enabled { LucideIcon::Settings } else { LucideIcon::Power })
+                                                .tooltip(if is_enabled { "Disable / Configure" } else { "Enable" })
+                                                .ghost()
+                                                .xsmall()
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    if is_enabled {
+                                                        cx.emit(WorkbenchActionEvent::OpenSettings { section: Some(id_tog.clone()) });
+                                                    } else {
+                                                        cx.emit(WorkbenchActionEvent::TogglePackageEnabled { id: id_tog.clone(), enabled: true });
+                                                    }
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    ),
             )
             .into_any_element()
     }
@@ -269,50 +390,30 @@ impl PrimarySideBarPanel {
         };
         let q = self.ext_query.trim().to_ascii_lowercase();
 
-        // Merge installed + remote catalog (deduplicated by id, preferring remote manifest for latest metadata while tracking installed state).
-        let mut combined: Vec<(PackageManifest, bool, bool)> = Vec::new();
-        for inst in &installed_list {
-            combined.push((inst.manifest.clone(), true, inst.enabled));
-        }
-        for remote in catalog {
-            if let Some(existing) = combined.iter_mut().find(|(m, _, _)| m.id == remote.id) {
-                if existing.0.download_url.is_none() && remote.download_url.is_some() {
-                    existing.0.download_url = remote.download_url;
-                }
-                if existing.0.themes.is_empty() && !remote.themes.is_empty() {
-                    existing.0.themes = remote.themes;
-                }
-            } else {
-                combined.push((remote, false, false));
+        let mut installed_cards = Vec::new();
+        let mut popular_cards = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+
+        for inst in installed_list {
+            let m = inst.manifest;
+            seen.insert(m.id.clone());
+            let kind_ok = self.ext_filter == "all" || self.ext_filter == "installed" || m.kind.as_str() == self.ext_filter;
+            let q_ok = q.is_empty() || m.name.to_ascii_lowercase().contains(&q) || m.id.to_ascii_lowercase().contains(&q) || m.description.to_ascii_lowercase().contains(&q);
+            if kind_ok && q_ok {
+                installed_cards.push((m, true, inst.enabled));
             }
         }
-        combined.sort_by_key(|(m, inst, _)| (!*inst, m.kind.as_str().to_string(), m.name.clone()));
-
-        let filtered: Vec<_> = combined
-            .into_iter()
-            .filter(|(m, inst, _)| {
-                let kind_ok = match self.ext_filter.as_str() {
-                    "installed" => *inst,
-                    "extension" => m.kind == PackageKind::Extension,
-                    "driver" => m.kind == PackageKind::Driver,
-                    "theme" => m.kind == PackageKind::Theme,
-                    _ => true,
-                };
-                let q_ok = q.is_empty()
-                    || m.name.to_ascii_lowercase().contains(&q)
-                    || m.id.to_ascii_lowercase().contains(&q)
-                    || m.description.to_ascii_lowercase().contains(&q)
-                    || m.categories.iter().any(|c| c.to_ascii_lowercase().contains(&q));
-                kind_ok && q_ok
-            })
-            .collect();
+        for remote in catalog {
+            if seen.contains(&remote.id) { continue; }
+            let kind_ok = self.ext_filter != "installed" && (self.ext_filter == "all" || remote.kind.as_str() == self.ext_filter);
+            let q_ok = q.is_empty() || remote.name.to_ascii_lowercase().contains(&q) || remote.id.to_ascii_lowercase().contains(&q) || remote.description.to_ascii_lowercase().contains(&q);
+            if kind_ok && q_ok {
+                popular_cards.push((remote, false, false));
+            }
+        }
 
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
-        let fg = cx.theme().foreground;
-        let accent = cx.theme().primary;
-        let warn = cx.theme().warning;
-        let hover_bg = cx.theme().list_active;
 
         v_flex()
             .flex_1()
@@ -330,7 +431,7 @@ impl PrimarySideBarPanel {
                             .child(
                                 Button::new("ext-refresh")
                                     .icon(LucideIcon::RefreshCw)
-                                    .tooltip("Sync live marketplace catalog from https://aaclient.cc.cd")
+                                    .tooltip("Sync live Marketplace")
                                     .ghost()
                                     .xsmall()
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::RefreshMarketplace))),
@@ -361,91 +462,329 @@ impl PrimarySideBarPanel {
                     .flex_1()
                     .id("sb-ext-list")
                     .overflow_y_scroll()
-                    .p_1p5()
-                    .gap_1()
-                    .children(filtered.into_iter().map(|(m, is_installed, is_enabled)| {
-                        let m_detail = m.clone();
-                        let m_install = m.clone();
-                        let req_ext = m.requires_extension.clone();
-                        let req_missing = req_ext
-                            .as_deref()
-                            .is_some_and(|r| !self.store.read(cx).registry.is_enabled(r));
-                        let icon = resolve_icon(m.display_icon());
+                    .p_2()
+                    .gap_2()
+                    .child(
+                        h_flex().justify_between().items_center()
+                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child(format!("INSTALLED ({})", installed_cards.len())))
+                    )
+                    .children(installed_cards.into_iter().map(|(m, i, e)| self.render_ext_card(m, i, e, cx)))
+                    .when(!popular_cards.is_empty(), |el| {
+                        el.child(div().pt_2().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child(format!("MARKETPLACE ({})", popular_cards.len())))
+                            .children(popular_cards.into_iter().map(|(m, i, e)| self.render_ext_card(m, i, e, cx)))
+                    }),
+            )
+            .into_any_element()
+    }
 
-                        h_flex()
-                            .id(SharedString::from(format!("ext-row-{}", m.id)))
-                            .p_2()
-                            .gap_2()
-                            .rounded_sm()
+    fn render_db_tree(&self, empty_msg: String, cx: &mut Context<Self>) -> AnyElement {
+        let q = self.db_filter.trim().to_ascii_lowercase();
+        let (connections, active_id, schema_cache, sessions) = {
+            let st = self.store.read(cx);
+            (st.connections.clone(), st.active_connection_id.clone(), st.schema_cache.clone(), st.sessions.clone())
+        };
+        let border = cx.theme().border;
+        let muted = cx.theme().muted_foreground;
+        let fg = cx.theme().foreground;
+        let hover_bg = cx.theme().list_active;
+        let ok = Hsla::from(rgba(0x4ade80ff));
+        let warn = Hsla::from(rgba(0xfbbf24ff));
+        let danger = Hsla::from(rgba(0xf87171ff));
+        let info = Hsla::from(rgba(0x60a5faff));
+        let violet = Hsla::from(rgba(0xc084fcff));
+
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(div().p_2().child(Input::new(&self.db_filter_input).xsmall()))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .id("sb-db-tree-scroll")
+                    .overflow_y_scroll()
+                    .px_1p5()
+                    .pb_3()
+                    .gap_1()
+                    .when(connections.is_empty(), |el| {
+                        el.child(div().p_3().text_xs().text_color(muted).child(empty_msg))
+                    })
+                    .children(connections.into_iter().filter_map(|conn| {
+                        let cid = conn.id.clone();
+                        let conn_matches = q.is_empty() || conn.name.to_ascii_lowercase().contains(&q);
+                        let info_opt = schema_cache.get(&cid).cloned();
+                        let conn_sessions: Vec<_> = sessions.iter().filter(|s| s.conn_id == cid).cloned().collect();
+                        if !conn_matches {
+                            let info_ref = info_opt.as_ref();
+                            let hit_obj = info_ref.map(|inf| {
+                                inf.tables.iter().any(|t| t.name.to_ascii_lowercase().contains(&q))
+                                    || inf.views.iter().any(|v| v.name.to_ascii_lowercase().contains(&q))
+                                    || inf.triggers.iter().any(|(tn, tb)| tn.to_ascii_lowercase().contains(&q) || tb.to_ascii_lowercase().contains(&q))
+                                    || inf.users.iter().any(|u| u.name.to_ascii_lowercase().contains(&q) || u.role.to_ascii_lowercase().contains(&q))
+                            }).unwrap_or(false)
+                                || conn_sessions.iter().any(|s| s.label.to_ascii_lowercase().contains(&q));
+                            if !hit_obj {
+                                return None;
+                            }
+                        }
+                        let is_active = active_id.as_deref() == Some(cid.as_str());
+                        let (tag, tag_fg, tag_bg) = engine_badge(conn.engine);
+                        let active_n = self.store.read(cx).active_session_count(&cid);
+                        let paused_n = self.store.read(cx).paused_session_count(&cid);
+                        let dot_color = if active_n > 0 { ok } else if paused_n > 0 { warn } else { muted };
+                        let conn_key = format!("conn:{cid}");
+                        let conn_open = self.store.read(cx).is_expanded(&conn_key) || !q.is_empty();
+
+                        let cid_tog = cid.clone();
+                        let cid_play = cid.clone();
+                        let cid_pause = cid.clone();
+                        let cid_stop = cid.clone();
+
+                        Some(v_flex()
+                            .gap_0p5()
+                            .p_1()
+                            .rounded_md()
                             .border_1()
-                            .border_color(border)
-                            .items_start()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(hover_bg))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(WorkbenchActionEvent::OpenPackageDetail(m_detail.clone()));
-                            }))
-                            .child(Icon::new(icon).small().text_color(accent))
+                            .border_color(if is_active { Hsla::from(rgba(0x2563eb66)) } else { Hsla::from(rgba(0x00000000)) })
+                            .bg(if is_active { Hsla::from(rgba(0x2563eb14)) } else { Hsla::from(rgba(0x00000000)) })
+                            // Connection Header Row with live Play / Pause / Close controls!
                             .child(
-                                v_flex()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_0p5()
+                                h_flex()
+                                    .id(SharedString::from(format!("db-conn-row-{cid}")))
+                                    .px_1()
+                                    .py_1()
+                                    .gap_1p5()
+                                    .rounded_sm()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(hover_bg))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = cid_tog.clone();
+                                        this.store.update(cx, |st, cx| {
+                                            st.active_connection_id = Some(id.clone());
+                                            st.toggle_node(format!("conn:{id}"));
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    }))
+                                    .child(Icon::new(if conn_open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }).xsmall().text_color(muted))
+                                    .child(div().size(px(7.)).rounded_full().bg(dot_color).flex_shrink_0())
+                                    .child(div().px_1().py_0p5().rounded_sm().bg(tag_bg).text_xs().font_weight(FontWeight::BOLD).text_color(tag_fg).child(tag))
+                                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg).truncate().flex_1().child(conn.name.clone()))
                                     .child(
-                                        h_flex()
-                                            .gap_1()
-                                            .items_center()
-                                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg).truncate().child(m.name.clone()))
-                                            .when(m.verified, |el| el.child(Icon::new(LucideIcon::BadgeCheck).xsmall().text_color(accent))),
-                                    )
-                                    .child(div().text_xs().text_color(muted).truncate().child(m.description.clone()))
-                                    .child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .child(div().text_xs().text_color(muted).child(format!("{} · v{}", m.kind.label(), m.version)))
-                                            .when_some(req_ext.clone(), |el, req| {
-                                                el.child(
-                                                    div()
-                                                        .text_xs()
-                                                        .text_color(if req_missing { warn } else { muted })
-                                                        .child(format!("req: {req}")),
-                                                )
-                                            }),
-                                    )
-                                    .child(
-                                        h_flex()
-                                            .pt_1()
-                                            .gap_1()
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                            .when(!is_installed, |el| {
-                                                el.child(
-                                                    Button::new(SharedString::from(format!("ext-inst-{}", m.id)))
-                                                        .icon(LucideIcon::Download)
-                                                        .label("Install")
-                                                        .primary()
-                                                        .xsmall()
-                                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                                            cx.emit(WorkbenchActionEvent::InstallPackage(m_install.clone()));
-                                                        })),
-                                                )
-                                            })
-                                            .when(is_installed, |el| {
-                                                let id_tog = m.id.clone();
-                                                el.child(
-                                                    Button::new(SharedString::from(format!("ext-tog-{}", m.id)))
-                                                        .label(if is_enabled { "Installed" } else { "Enable" })
-                                                        .ghost()
-                                                        .xsmall()
-                                                        .on_click(cx.listener(move |_, _, _, cx| {
-                                                            cx.emit(WorkbenchActionEvent::TogglePackageEnabled { id: id_tog.clone(), enabled: !is_enabled });
-                                                        })),
-                                                )
-                                            }),
+                                        div().px_1().py_0p5().rounded_sm()
+                                            .bg(if active_n > 0 { Hsla::from(rgba(0x4ade8022)) } else if paused_n > 0 { Hsla::from(rgba(0xfbbf2422)) } else { Hsla::from(rgba(0x8d90a022)) })
+                                            .text_xs().text_color(dot_color)
+                                            .child(if active_n == 0 && paused_n > 0 { format!("{paused_n}P") } else { format!("{active_n}") }),
                                     ),
                             )
+                            // Connection toolbar: Play / Pause / Stop / SQL / Refresh
+                            .child(
+                                h_flex().pl_5().pr_1().pb_0p5().gap_1().items_center().justify_between()
+                                    .child(div().text_xs().text_color(muted).child(if active_n > 0 { format!("{active_n} conn active") } else if paused_n > 0 { format!("{paused_n} paused") } else { "disconnected".into() }))
+                                    .child(
+                                        h_flex().gap_0p5()
+                                            .child(Button::new(SharedString::from(format!("db-play-{cid}"))).icon(LucideIcon::Play).tooltip("Connect / Resume session").ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                                                let id = cid_play.clone();
+                                                let res = this.store.update(cx, |st, cx| { let r = st.connect_session(&id); cx.notify(); r });
+                                                match res {
+                                                    Ok(n) => cx.emit(WorkbenchActionEvent::StatusMessage(format!("Connected ({n} objects)"))),
+                                                    Err(e) => cx.emit(WorkbenchActionEvent::StatusMessage(format!("Connect failed: {e}"))),
+                                                }
+                                                cx.emit(WorkbenchActionEvent::LogsUpdated);
+                                            })))
+                                            .child(Button::new(SharedString::from(format!("db-pause-{cid}"))).icon(LucideIcon::Pause).tooltip("Pause active sessions").ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                                                let id = cid_pause.clone();
+                                                this.store.update(cx, |st, cx| { st.pause_conn(&id); cx.notify(); });
+                                                cx.emit(WorkbenchActionEvent::StatusMessage("Session paused".into()));
+                                                cx.emit(WorkbenchActionEvent::LogsUpdated);
+                                            })))
+                                            .child(Button::new(SharedString::from(format!("db-stop-{cid}"))).icon(LucideIcon::Square).tooltip("Close all connections for this DB").ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                                                let id = cid_stop.clone();
+                                                this.store.update(cx, |st, cx| { st.disconnect_conn(&id); cx.notify(); });
+                                                cx.emit(WorkbenchActionEvent::StatusMessage("Closed database connections".into()));
+                                                cx.emit(WorkbenchActionEvent::LogsUpdated);
+                                            }))),
+                                    ),
+                            )
+                            // Expandable full hierarchy tree
+                            .when(conn_open, |el| {
+                                let tables_key = format!("tables:{cid}");
+                                let tables_open = self.store.read(cx).is_expanded(&tables_key);
+                                let views_key = format!("views:{cid}");
+                                let views_open = self.store.read(cx).is_expanded(&views_key);
+                                let triggers_key = format!("triggers:{cid}");
+                                let triggers_open = self.store.read(cx).is_expanded(&triggers_key);
+                                let users_key = format!("users:{cid}");
+                                let users_open = self.store.read(cx).is_expanded(&users_key);
+                                let props_key = format!("props:{cid}");
+                                let props_open = self.store.read(cx).is_expanded(&props_key);
+                                let sess_key = format!("sessions:{cid}");
+                                let sess_open = self.store.read(cx).is_expanded(&sess_key);
+
+                                let info_data = info_opt.unwrap_or_default();
+                                let filtered_tables: Vec<_> = info_data.tables.into_iter().filter(|t| q.is_empty() || conn_matches || t.name.to_ascii_lowercase().contains(&q)).collect();
+                                let views: Vec<_> = info_data.views.into_iter().filter(|v| q.is_empty() || conn_matches || v.name.to_ascii_lowercase().contains(&q)).collect();
+                                let triggers: Vec<_> = info_data.triggers.into_iter().filter(|(tn, tb)| q.is_empty() || conn_matches || tn.to_ascii_lowercase().contains(&q) || tb.to_ascii_lowercase().contains(&q)).collect();
+                                let users: Vec<_> = info_data.users.into_iter().filter(|u| q.is_empty() || conn_matches || u.name.to_ascii_lowercase().contains(&q) || u.role.to_ascii_lowercase().contains(&q)).collect();
+                                let props = info_data.props;
+                                let conn_sessions: Vec<_> = conn_sessions.into_iter().filter(|s| q.is_empty() || conn_matches || s.label.to_ascii_lowercase().contains(&q)).collect();
+
+                                el.child(
+                                    v_flex().pl_3().gap_0p5()
+                                        // Tables branch
+                                        .child(tree_branch(SharedString::from(format!("br-tbl-{cid}")), tables_open, LucideIcon::Table2, info, format!("tables ({})", filtered_tables.len()), cx, tables_key))
+                                        .when(tables_open, |b| {
+                                            b.children(filtered_tables.into_iter().map(|tbl| {
+                                                let tname = tbl.name.clone();
+                                                let tschema = tbl.schema.clone();
+                                                let tkey = format!("tbl:{cid}:{tschema}:{tname}");
+                                                let topen = self.store.read(cx).is_expanded(&tkey);
+                                                let cid_open = cid.clone();
+                                                let t_open_name = tname.clone();
+                                                let t_open_schema = tschema.clone();
+                                                let fk_cnt = tbl.foreign_keys.len();
+                                                let row_est = tbl.row_estimate.map(|n| n.to_string()).unwrap_or_default();
+                                                let tkey_tog = tkey.clone();
+
+                                                v_flex()
+                                                    .pl_3().gap_0p5()
+                                                    .child(
+                                                        h_flex()
+                                                            .id(SharedString::from(format!("tr-t-{cid}-{tname}")))
+                                                            .px_1().py_0p5().gap_1p5().rounded_sm().items_center().justify_between().cursor_pointer()
+                                                            .hover(|s| s.bg(hover_bg))
+                                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                                cx.emit(WorkbenchActionEvent::OpenTable { conn_id: cid_open.clone(), schema: t_open_schema.clone(), table: t_open_name.clone() });
+                                                            }))
+                                                            .child(
+                                                                h_flex().gap_1().items_center().min_w_0()
+                                                                    .child(
+                                                                        div().id(SharedString::from(format!("chev-{tkey_tog}"))).cursor_pointer()
+                                                                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                                this.store.update(cx, |st, _| st.toggle_node(tkey_tog.clone()));
+                                                                                cx.notify();
+                                                                            }))
+                                                                            .child(Icon::new(if topen { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }).xsmall().text_color(muted)),
+                                                                    )
+                                                                    .child(Icon::new(LucideIcon::Table2).xsmall().text_color(info))
+                                                                    .child(div().text_xs().text_color(fg).truncate().child(tname.clone())),
+                                                            )
+                                                            .child(
+                                                                h_flex().gap_1().items_center()
+                                                                    .when(fk_cnt > 0, |r| {
+                                                                        r.child(div().px_1().rounded_sm().bg(Hsla::from(rgba(0x34d39926))).text_xs().text_color(Hsla::from(rgba(0x34d399ff))).child(format!("FK:{fk_cnt}")))
+                                                                    })
+                                                                    .when(!row_est.is_empty(), |r| {
+                                                                        r.child(div().text_xs().text_color(muted).child(row_est))
+                                                                    }),
+                                                            ),
+                                                    )
+                                                    .when(topen, |sub| {
+                                                        sub.children(tbl.columns.into_iter().map(|col| {
+                                                            let c_label = col.name.clone();
+                                                            let c_type = col.data_type.clone();
+                                                            let is_pk = col.primary_key;
+                                                            let detail_json = serde_json::to_string_pretty(&col).unwrap_or_default();
+                                                            let col_title = format!("{tname}.{c_label}");
+                                                            h_flex()
+                                                                .id(SharedString::from(format!("tr-col-{cid}-{tname}-{c_label}")))
+                                                                .pl_6().pr_2().py_0p5().gap_1p5().rounded_sm().items_center().justify_between().cursor_pointer()
+                                                                .hover(|s| s.bg(hover_bg))
+                                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                                    this.store.update(cx, |st, cx| {
+                                                                        st.inspector = InspectorPayload::Cell { column: col_title.clone(), value: c_type.clone(), row_json: detail_json.clone() };
+                                                                        cx.notify();
+                                                                    });
+                                                                    cx.emit(WorkbenchActionEvent::InspectUpdated);
+                                                                }))
+                                                                .child(h_flex().gap_1().items_center().min_w_0()
+                                                                    .child(Icon::new(if is_pk { LucideIcon::Key } else { LucideIcon::Columns2 }).xsmall().text_color(if is_pk { warn } else { muted }))
+                                                                    .child(div().text_xs().text_color(fg).truncate().child(c_label)))
+                                                                .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(muted).child(col.data_type))
+                                                        }))
+                                                        .children(tbl.indexes.into_iter().map(|idx| {
+                                                            h_flex().pl_6().pr_2().py_0p5().gap_1p5().items_center().justify_between()
+                                                                .child(h_flex().gap_1().items_center().min_w_0()
+                                                                    .child(Icon::new(LucideIcon::Hash).xsmall().text_color(violet))
+                                                                    .child(div().text_xs().text_color(muted).truncate().child(idx.name)))
+                                                                .child(div().text_xs().text_color(muted).child(if idx.unique { "uniq" } else { "idx" }))
+                                                        }))
+                                                        .children(tbl.foreign_keys.into_iter().map(|fk| {
+                                                            h_flex().pl_6().pr_2().py_0p5().gap_1p5().items_center()
+                                                                .child(Icon::new(LucideIcon::Link2).xsmall().text_color(ok))
+                                                                .child(div().text_xs().text_color(ok).truncate().child(format!("{} → {}.{}", fk.column, fk.ref_table, fk.ref_column)))
+                                                        }))
+                                                    })
+                                            }))
+                                        })
+                                        // Views branch
+                                        .child(tree_branch(SharedString::from(format!("br-vw-{cid}")), views_open, LucideIcon::Eye, violet, format!("views ({})", views.len()), cx, views_key))
+                                        .when(views_open, |b| {
+                                            b.children(views.into_iter().map(|v| {
+                                                let cid_v = cid.clone();
+                                                let vs = v.schema.clone();
+                                                let vn = v.name.clone();
+                                                h_flex().id(SharedString::from(format!("tr-vw-{cid}-{vn}"))).pl_5().pr_2().py_0p5().gap_1p5().cursor_pointer()
+                                                    .hover(|s| s.bg(hover_bg))
+                                                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTable { conn_id: cid_v.clone(), schema: vs.clone(), table: vn.clone() })))
+                                                    .child(Icon::new(LucideIcon::Eye).xsmall().text_color(violet))
+                                                    .child(div().text_xs().text_color(fg).truncate().child(v.name))
+                                            }))
+                                        })
+                                        // Triggers branch
+                                        .child(tree_branch(SharedString::from(format!("br-trg-{cid}")), triggers_open, LucideIcon::Zap, warn, format!("triggers ({})", triggers.len()), cx, triggers_key))
+                                        .when(triggers_open, |b| {
+                                            b.children(triggers.into_iter().map(|(tn, tb)| {
+                                                h_flex().pl_5().pr_2().py_0p5().gap_1p5().items_center()
+                                                    .child(Icon::new(LucideIcon::Zap).xsmall().text_color(warn))
+                                                    .child(div().text_xs().text_color(fg).truncate().child(format!("{tn} ({tb})")))
+                                            }))
+                                        })
+                                        // Users & Roles branch
+                                        .child(tree_branch(SharedString::from(format!("br-usr-{cid}")), users_open, LucideIcon::Users, ok, format!("users & roles ({})", users.len()), cx, users_key))
+                                        .when(users_open, |b| {
+                                            b.children(users.into_iter().map(|u| {
+                                                h_flex().pl_5().pr_2().py_0p5().gap_1p5().items_center().justify_between()
+                                                    .child(h_flex().gap_1().items_center().min_w_0()
+                                                        .child(Icon::new(LucideIcon::Users).xsmall().text_color(ok))
+                                                        .child(div().text_xs().text_color(fg).truncate().child(u.name)))
+                                                    .child(div().text_xs().text_color(muted).child(u.role))
+                                            }))
+                                        })
+                                        // Database Info branch
+                                        .child(tree_branch(SharedString::from(format!("br-prop-{cid}")), props_open, LucideIcon::Info, info, format!("database info ({})", props.len()), cx, props_key))
+                                        .when(props_open, |b| {
+                                            b.children(props.into_iter().map(|(k, v)| {
+                                                h_flex().pl_5().pr_2().py_0p5().justify_between().items_center()
+                                                    .child(div().text_xs().text_color(muted).child(k))
+                                                    .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(fg).child(v))
+                                            }))
+                                        })
+                                        // Active Sessions branch
+                                        .child(tree_branch(SharedString::from(format!("br-ses-{cid}")), sess_open, LucideIcon::Activity, if active_n > 0 { ok } else { muted }, format!("sessions ({})", conn_sessions.len()), cx, sess_key))
+                                        .when(sess_open, |b| {
+                                            b.when(conn_sessions.is_empty(), |e| e.child(div().pl_5().text_xs().text_color(muted).child("No active sessions")))
+                                            .children(conn_sessions.into_iter().map(|s| {
+                                                let sid = s.id.clone();
+                                                let scol = match s.state { SessionState::Active => ok, SessionState::Paused => warn, SessionState::Closed => danger };
+                                                h_flex().pl_5().pr_1().py_0p5().gap_1p5().items_center().justify_between()
+                                                    .child(h_flex().gap_1().items_center().min_w_0()
+                                                        .child(div().size(px(6.)).rounded_full().bg(scol))
+                                                        .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(fg).truncate().child(format!("{} · {}q", s.label, s.queries_run))))
+                                                    .child(Button::new(SharedString::from(format!("ses-x-{sid}"))).icon(LucideIcon::X).tooltip("Close this session").ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                                                        let id = sid.clone();
+                                                        this.store.update(cx, |st, cx| { st.close_session(&id); cx.notify(); });
+                                                        cx.emit(WorkbenchActionEvent::LogsUpdated);
+                                                    })))
+                                            }))
+                                        }),
+                                )
+                            }))
                     })),
+            )
+            .child(
+                div().h(px(1.)).bg(border),
             )
             .into_any_element()
     }
@@ -464,25 +803,14 @@ impl PrimarySideBarPanel {
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let fg = cx.theme().foreground;
-        let accent = cx.theme().primary;
         let hover_bg = cx.theme().list_active;
 
         let Some(first_view) = views.first() else {
-            return v_flex()
-                .flex_1()
-                .p_3()
-                .gap_2()
-                .child(div().text_xs().text_color(muted).child("No sidebar views registered for this container."))
+            return v_flex().flex_1().p_3().gap_2()
+                .child(div().text_xs().text_color(muted).child("No sidebar views registered."))
                 .when_some(owner_pkg, |el, pkg| {
                     let m = pkg.manifest;
-                    el.child(
-                        Button::new("sb-open-owner")
-                            .label("Open Details & Welcome")
-                            .small()
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(WorkbenchActionEvent::OpenPackageDetail(m.clone()));
-                            })),
-                    )
+                    el.child(Button::new("sb-open-owner").label("Details & Welcome").small().on_click(cx.listener(move |_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenPackageDetail(m.clone())))))
                 })
                 .into_any_element();
         };
@@ -498,12 +826,7 @@ impl PrimarySideBarPanel {
             .collect();
 
         let action_bar = h_flex()
-            .px_2()
-            .py_1p5()
-            .gap_1()
-            .flex_wrap()
-            .border_b_1()
-            .border_color(border)
+            .px_2().py_1p5().gap_1().flex_wrap().border_b_1().border_color(border)
             .children(view.actions.into_iter().map(|act| {
                 let cmd_id = act.command_id.clone();
                 let (handler, target) = self
@@ -528,168 +851,37 @@ impl PrimarySideBarPanel {
             }));
 
         let body: AnyElement = match view.kind.as_str() {
-            "connections" => {
-                let q = self.db_filter.trim().to_ascii_lowercase();
-                let (connections, active_id, tables_cache) = {
-                    let st = self.store.read(cx);
-                    (st.connections.clone(), st.active_connection_id.clone(), st.tables_cache.clone())
-                };
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .child(div().p_2().child(Input::new(&self.db_filter_input).xsmall()))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .id("sb-db-scroll")
-                            .overflow_y_scroll()
-                            .px_1p5()
-                            .pb_3()
-                            .gap_1()
-                            .when(connections.is_empty(), |el| {
-                                el.child(div().p_2().text_xs().text_color(muted).child(view.empty_message.clone()))
-                            })
-                            .children(connections.into_iter().map(|conn| {
-                                let is_active = active_id.as_deref() == Some(conn.id.as_str());
-                                let tables = tables_cache.get(&conn.id).cloned().unwrap_or_default();
-                                let cid = conn.id.clone();
-                                let cid_sel = conn.id.clone();
-                                let engine_icon = match conn.engine {
-                                    EngineKind::Sqlite => LucideIcon::FileCode,
-                                    EngineKind::Redis | EngineKind::Valkey => LucideIcon::Zap,
-                                    EngineKind::HttpApi => LucideIcon::Globe,
-                                    _ => LucideIcon::Server,
-                                };
-                                let filtered_tables: Vec<_> = tables
-                                    .into_iter()
-                                    .filter(|t| {
-                                        q.is_empty()
-                                            || t.name.to_ascii_lowercase().contains(&q)
-                                            || conn.name.to_ascii_lowercase().contains(&q)
-                                    })
-                                    .collect();
-                                v_flex()
-                                    .gap_0p5()
-                                    .child(
-                                        h_flex()
-                                            .id(SharedString::from(format!("db-c-{}", conn.id)))
-                                            .px_2().py_1p5().gap_2().rounded_sm().items_center().cursor_pointer()
-                                            .when(is_active, |el| el.bg(hover_bg))
-                                            .hover(|s| s.bg(hover_bg))
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                let id = cid_sel.clone();
-                                                this.store.update(cx, |st, cx| {
-                                                    st.active_connection_id = Some(id.clone());
-                                                    if !st.tables_cache.contains_key(&id) {
-                                                        let _ = st.refresh_tables(&id);
-                                                    }
-                                                    cx.notify();
-                                                });
-                                                cx.emit(WorkbenchActionEvent::LogsUpdated);
-                                            }))
-                                            .child(Icon::new(engine_icon).small().text_color(accent))
-                                            .child(
-                                                v_flex()
-                                                    .flex_1().min_w_0()
-                                                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(fg).truncate().child(conn.name))
-                                                    .child(div().text_xs().text_color(muted).child(conn.engine.label())),
-                                            ),
-                                    )
-                                    .children(filtered_tables.into_iter().map(|tbl| {
-                                        let icon = match tbl.kind.as_str() {
-                                            "view" => LucideIcon::Eye,
-                                            "key" => LucideIcon::KeyRound,
-                                            _ => LucideIcon::Table2,
-                                        };
-                                        let cid2 = cid.clone();
-                                        let schema = tbl.schema.clone();
-                                        let tname = tbl.name.clone();
-                                        let cnt = tbl.row_estimate.map(|n| n.to_string()).unwrap_or_default();
-                                        h_flex()
-                                            .id(SharedString::from(format!("db-t-{cid2}-{schema}-{tname}")))
-                                            .pl_6().pr_2().py_1().gap_2().rounded_sm().items_center().justify_between().cursor_pointer()
-                                            .hover(|s| s.bg(hover_bg))
-                                            .on_click(cx.listener(move |_, _, _, cx| {
-                                                cx.emit(WorkbenchActionEvent::OpenTable { conn_id: cid2.clone(), schema: schema.clone(), table: tname.clone() });
-                                            }))
-                                            .child(
-                                                h_flex().gap_1p5().min_w_0().items_center()
-                                                    .child(Icon::new(icon).xsmall().text_color(muted))
-                                                    .child(div().text_xs().text_color(fg).truncate().child(tbl.name)),
-                                            )
-                                            .when(!cnt.is_empty(), |el| el.child(div().text_xs().text_color(muted).child(cnt)))
-                                    }))
-                            })),
-                    )
-                    .into_any_element()
-            }
+            "connections" => self.render_db_tree(view.empty_message.clone(), cx),
             "mcp-tools" => {
                 let tools = andclient_mcp::tool_definitions();
                 let list = tools.as_array().cloned().unwrap_or_default();
-                v_flex()
-                    .flex_1()
-                    .p_2()
-                    .gap_2()
-                    .child(div().text_xs().text_color(muted).child("Registered JSON-RPC 2.0 stdio tools:"))
+                v_flex().flex_1().p_2().gap_2()
+                    .child(div().text_xs().text_color(muted).child("JSON-RPC 2.0 stdio tools:"))
                     .children(list.into_iter().map(|t| {
                         let name = t["name"].as_str().unwrap_or("tool").to_string();
                         let desc = t["description"].as_str().unwrap_or("").to_string();
-                        v_flex()
-                            .p_2().gap_0p5().rounded_sm().border_1().border_color(border)
-                            .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(accent).child(name))
+                        v_flex().p_2().gap_0p5().rounded_md().border_1().border_color(border).bg(cx.theme().background)
+                            .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(Hsla::from(rgba(0xc084fcff))).child(name))
                             .child(div().text_xs().text_color(muted).child(desc))
                     }))
-                    .child(
-                        Button::new("sb-mcp-open")
-                            .icon(LucideIcon::Braces)
-                            .label("Open MCP Inspector")
-                            .small()
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenMcpTab))),
-                    )
+                    .child(Button::new("sb-mcp-open").icon(LucideIcon::Braces).label("Open MCP Inspector").primary().small().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenMcpTab))))
                     .into_any_element()
             }
-            "api-collections" => v_flex()
-                .flex_1()
-                .p_3()
-                .gap_2()
+            "api-collections" => v_flex().flex_1().p_3().gap_2()
                 .child(div().text_xs().text_color(muted).child(view.empty_message.clone()))
-                .child(
-                    Button::new("sb-api-open")
-                        .icon(LucideIcon::Globe)
-                        .label("New HTTP Request Tab")
-                        .primary()
-                        .small()
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenApiClient))),
-                )
+                .child(Button::new("sb-api-open").icon(LucideIcon::Globe).label("New HTTP Request").primary().small().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenApiClient))))
                 .into_any_element(),
-            _ => v_flex()
-                .flex_1()
-                .p_3()
-                .gap_2()
+            "terminals" => v_flex().flex_1().p_3().gap_2()
+                .child(div().text_xs().text_color(muted).child("Launch an interactive host shell session inside the workbench."))
+                .child(Button::new("sb-term-open").icon(LucideIcon::SquareTerminal).label("New Terminal Session").primary().small().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTerminal))))
+                .into_any_element(),
+            _ => v_flex().flex_1().p_3().gap_2()
                 .child(div().text_xs().text_color(muted).child(view.empty_message.clone()))
                 .when_some(owner_pkg.clone(), |el, pkg| {
                     let m_det = pkg.manifest.clone();
                     let m_wb = pkg.manifest.clone();
-                    el.child(
-                        Button::new("sb-gen-open-wb")
-                            .icon(resolve_icon(m_wb.display_icon()))
-                            .label("Open Workbench Tab")
-                            .primary()
-                            .small()
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(WorkbenchActionEvent::OpenExtensionWorkbench(m_wb.clone()));
-                            })),
-                    )
-                    .child(
-                        Button::new("sb-gen-open-det")
-                            .icon(LucideIcon::Info)
-                            .label("Details & Welcome")
-                            .ghost()
-                            .small()
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(WorkbenchActionEvent::OpenPackageDetail(m_det.clone()));
-                            })),
-                    )
+                    el.child(Button::new("sb-gen-open-wb").icon(resolve_icon(m_wb.display_icon())).label("Open Workbench").primary().small().on_click(cx.listener(move |_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenExtensionWorkbench(m_wb.clone())))))
+                        .child(Button::new("sb-gen-open-det").icon(LucideIcon::Info).label("Details & Welcome").ghost().small().on_click(cx.listener(move |_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenPackageDetail(m_det.clone())))))
                 })
                 .into_any_element(),
         };
@@ -703,43 +895,59 @@ impl PrimarySideBarPanel {
                 v_flex()
                     .p_2()
                     .gap_1()
-                    .border_t_1()
-                    .border_color(border)
                     .bg(cx.theme().background)
                     .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).child(format!("DRIVERS ({})", attached_drivers.len())))
-                            .child(
-                                Button::new("sb-drv-more")
-                                    .icon(LucideIcon::Plus)
-                                    .tooltip("Browse marketplace drivers")
-                                    .ghost()
-                                    .xsmall()
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".into())))),
-                            ),
+                        h_flex().justify_between().items_center()
+                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child(format!("DRIVERS ({})", attached_drivers.len())))
+                            .child(Button::new("sb-drv-more").icon(LucideIcon::Plus).tooltip("Browse drivers").ghost().xsmall().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".into()))))),
                     )
-                    .when(attached_drivers.is_empty(), |el| {
-                        el.child(div().text_xs().text_color(muted).child("No drivers attached yet."))
-                    })
+                    .when(attached_drivers.is_empty(), |el| el.child(div().text_xs().text_color(muted).child("None attached yet.")))
                     .children(attached_drivers.into_iter().map(|dm| {
                         let dm_id = dm.id.clone();
                         let dm_icon = resolve_icon(dm.display_icon());
                         let dm_name = dm.name.clone();
+                        let (tfg, _) = package_tint(dm.kind, &dm.id);
                         h_flex()
                             .id(SharedString::from(format!("sb-att-{dm_id}")))
                             .px_1p5().py_0p5().gap_1p5().rounded_sm().items_center().cursor_pointer()
                             .hover(|s| s.bg(hover_bg))
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                cx.emit(WorkbenchActionEvent::OpenPackageDetail(dm.clone()));
-                            }))
-                            .child(Icon::new(dm_icon).xsmall().text_color(accent))
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenPackageDetail(dm.clone()))))
+                            .child(Icon::new(dm_icon).xsmall().text_color(tfg))
                             .child(div().text_xs().text_color(fg).truncate().child(dm_name))
                     })),
             )
             .into_any_element()
     }
+}
+
+fn tree_branch(
+    id: SharedString,
+    open: bool,
+    icon: LucideIcon,
+    color: Hsla,
+    label: String,
+    cx: &mut Context<PrimarySideBarPanel>,
+    toggle_key: String,
+) -> impl IntoElement {
+    let muted = cx.theme().muted_foreground;
+    let fg = cx.theme().foreground;
+    let hover_bg = cx.theme().list_active;
+    h_flex()
+        .id(id)
+        .px_1()
+        .py_0p5()
+        .gap_1()
+        .rounded_sm()
+        .items_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(hover_bg))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.store.update(cx, |st, _| st.toggle_node(toggle_key.clone()));
+            cx.notify();
+        }))
+        .child(Icon::new(if open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }).xsmall().text_color(muted))
+        .child(Icon::new(icon).xsmall().text_color(color))
+        .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(fg).truncate().child(label))
 }
 
 impl EventEmitter<PanelEvent> for PrimarySideBarPanel {}
@@ -763,12 +971,34 @@ impl Panel for PrimarySideBarPanel {
 
 impl Render for PrimarySideBarPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (focused, radius, ring_px, gap_px, gapped) = {
+            let st = self.store.read(cx);
+            (st.focused_pane == "left", st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode)
+        };
+        let border = if focused && ring_px > 0.0 { cx.theme().ring } else { cx.theme().border };
         let content = match self.active_container.as_str() {
             "explorer" => self.render_explorer(cx),
             "search" => self.render_search(cx),
             "extensions" => self.render_extensions(cx),
             other => self.render_contributed_container(other, cx),
         };
-        v_flex().size_full().bg(cx.theme().sidebar).child(content)
+        div()
+            .size_full()
+            .when(gapped, |el| el.p(px(gap_px * 0.5)))
+            .bg(cx.theme().background)
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                this.store.update(cx, |st, _| st.focused_pane = "left".to_string());
+                cx.notify();
+            }))
+            .child(
+                v_flex()
+                    .size_full()
+                    .bg(cx.theme().sidebar)
+                    .rounded(px(radius))
+                    .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
+                    .border_color(border)
+                    .overflow_hidden()
+                    .child(content),
+            )
     }
 }

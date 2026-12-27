@@ -47,3 +47,43 @@ fn read_only_guard_and_secret_redaction_and_rss() {
     assert!(!redacted.contains("topsecret"));
     assert!(process_rss_mb() < 200.0);
 }
+
+#[test]
+fn sqlite_full_schema_hierarchy_introspection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("hierarchy.db");
+    let profile = create_sample_sqlite_db(&db_path).unwrap();
+    let hub = DriverHub::new().unwrap();
+
+    let info = hub.inspect_schema(&profile).unwrap();
+    assert!(!info.tables.is_empty());
+    let orders = info.tables.iter().find(|t| t.name == "orders").expect("orders table present");
+    assert!(!orders.columns.is_empty(), "orders columns should be introspected");
+    assert!(orders.row_estimate.unwrap_or(0) > 0, "orders row estimate should be > 0");
+    assert!(!orders.foreign_keys.is_empty(), "orders foreign keys should be introspected");
+    assert!(info.props.iter().any(|(k, _)| k == "File Size"));
+    assert!(info.props.iter().any(|(k, _)| k == "Journal Mode"));
+    assert!(info.props.iter().any(|(k, _)| k == "Foreign Keys"));
+}
+
+#[test]
+fn sqlite_expression_index_and_implicit_fk_target() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("edge.db");
+    let profile = create_sample_sqlite_db(&db_path).unwrap();
+    let hub = DriverHub::new().unwrap();
+
+    hub.execute_sql(&profile, "CREATE TABLE parents(id INTEGER PRIMARY KEY, label TEXT)").unwrap();
+    hub.execute_sql(&profile, "CREATE TABLE children(id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents, email TEXT)").unwrap();
+    hub.execute_sql(&profile, "CREATE UNIQUE INDEX ix_child_expr ON children(parent_id, lower(email))").unwrap();
+
+    let info = hub.inspect_schema(&profile).unwrap();
+    let child = info.tables.iter().find(|t| t.name == "children").expect("children table");
+    let idx = child.indexes.iter().find(|i| i.name == "ix_child_expr").expect("expr index");
+    assert_eq!(idx.columns.len(), 2, "expression term must be preserved");
+    assert_eq!(idx.columns[0], "parent_id");
+    assert!(idx.columns[1].starts_with("<expr"), "expected expr placeholder, got {:?}", idx.columns[1]);
+
+    let fk = child.foreign_keys.iter().find(|f| f.ref_table == "parents").expect("implicit fk");
+    assert_eq!(fk.ref_column, "id", "implicit parent FK column should resolve to PK 'id'");
+}
