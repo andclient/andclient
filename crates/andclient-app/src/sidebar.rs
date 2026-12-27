@@ -687,7 +687,9 @@ impl PrimarySideBarPanel {
                                     .rounded_md()
                                     .items_center()
                                     .cursor_pointer()
-                                    .when(conn_selected, |el| el.bg(sel_bg).child(div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.5)).bg(sel_bar).rounded_r_sm()))
+                                    .border_1()
+                                    .border_color(if conn_selected { sel_bar } else { Hsla::from(rgba(0x00000000)) })
+                                    .when(conn_selected, |el| el.bg(sel_bg))
                                     .hover(|s| s.bg(hover_bg))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let id = cid_tog.clone();
@@ -790,7 +792,9 @@ impl PrimarySideBarPanel {
                                                             .relative()
                                                             .h(row_h)
                                                             .px_1p5().gap_1p5().rounded_sm().items_center().justify_between().cursor_pointer()
-                                                            .when(tbl_sel, |el| el.bg(sel_bg).child(div().absolute().left_0().top(px(3.)).bottom(px(3.)).w(px(2.)).bg(sel_bar).rounded_r_sm()))
+                                                            .border_1()
+                                                            .border_color(if tbl_sel { sel_bar } else { Hsla::from(rgba(0x00000000)) })
+                                                            .when(tbl_sel, |el| el.bg(sel_bg))
                                                             .hover(|s| s.bg(hover_bg))
                                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                                 let sk = tkey_sel.clone();

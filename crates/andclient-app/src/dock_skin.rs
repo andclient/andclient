@@ -1,7 +1,8 @@
-//! Custom DockArea & TabGroup renderer: uniform crisp rounded outer panel frames wrapping
-//! tab header strip AND body as one unit, flush full-height curved active tabs with zero
-//! top gap and open-bottom contour flowing into one continuous baseline, subtle centered
-//! inactive separators, hover-only close buttons, invisible wide resize handles, and zoom toggle.
+//! Custom DockArea & TabGroup renderer:
+//! - Padding-based outer gaps (zero margin overflow => all 4 rounded corners stay 100% intact!)
+//! - Invisible wide dock-edge and split resize handles (zero resting lines in gaps; glow on hover/drag!)
+//! - Flush full-height curved active tabs with unbroken baseline & hover-only close buttons
+//! - Uniform rounded outer panel frames wrapping tab bar + body together.
 
 use crate::state::WorkbenchStore;
 use gpui_kit::assets::IconName as LucideIcon;
@@ -9,24 +10,157 @@ use gpui_kit::base::dock::{
     DockAreaRenderer, DockContext, DockPlacement, DragPanel, NodeId, PanelId, PanelState,
     PanelView as BasePanelView, TabGroupContext, TabGroupRenderer,
 };
-use gpui_kit::base::{ResizeHandleContext, ResizeHandleState};
+use gpui_kit::base::{HandleEdge, ResizeHandleContext, ResizeHandleState, resize_handle};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{DockSkin, PanelHandle, ToggleZoom};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
+
+#[derive(Clone)]
+struct DockResizePayload;
+
+impl Render for DockResizePayload {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
+}
 
 #[derive(Clone)]
 pub struct WorkbenchDockSkin {
     inner: Rc<DockSkin>,
     store: Entity<WorkbenchStore>,
+    resizing_dock: Rc<Cell<Option<DockPlacement>>>,
 }
 
 impl WorkbenchDockSkin {
     pub fn new(inner: Rc<DockSkin>, store: Entity<WorkbenchStore>) -> Rc<Self> {
-        Rc::new(Self { inner, store })
+        Rc::new(Self {
+            inner,
+            store,
+            resizing_dock: Rc::new(Cell::new(None)),
+        })
+    }
+}
+
+/// Invisible at rest across a generous hit zone; softly glows with theme `ring` ONLY on hover/drag.
+fn render_invisible_handle(handle: &ResizeHandleContext, cx: &App) -> Option<AnyElement> {
+    let state = handle.state();
+    let active = !matches!(state, ResizeHandleState::Idle);
+    let color = if active {
+        cx.theme().ring
+    } else {
+        Hsla::from(rgba(0x00000000))
+    };
+    let thickness = match state {
+        ResizeHandleState::Dragging | ResizeHandleState::Pressed => 3.0,
+        ResizeHandleState::Hovered => 2.0,
+        ResizeHandleState::Idle => 0.0,
+    };
+    let is_horiz = handle.axis() == Axis::Horizontal;
+    let hit = if is_horiz {
+        div()
+            .flex_none()
+            .w(px(10.))
+            .h_full()
+            .ml(px(-5.))
+            .mr(px(-5.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_col_resize()
+            .child(div().w(px(thickness)).h_full().bg(color).rounded_full())
+    } else {
+        div()
+            .flex_none()
+            .h(px(10.))
+            .w_full()
+            .mt(px(-5.))
+            .mb(px(-5.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_row_resize()
+            .child(div().h(px(thickness)).w_full().bg(color).rounded_full())
+    };
+    Some(hit.into_any_element())
+}
+
+struct InvisibleDockResizeTracker {
+    dock: DockContext,
+    resizing: Rc<Cell<Option<DockPlacement>>>,
+}
+
+impl Element for InvisibleDockResizeTracker {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> { None }
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> { None }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        (window.request_layout(Style::default(), None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Window,
+        _: &mut App,
+    ) -> Self::PrepaintState {
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut Self::RequestLayoutState,
+        _: &mut Self::PrepaintState,
+        window: &mut Window,
+        _: &mut App,
+    ) {
+        let placement = self.dock.placement();
+        if self.resizing.get() != Some(placement) {
+            return;
+        }
+        window.on_mouse_event({
+            let dock = self.dock.clone();
+            let resizing = self.resizing.clone();
+            move |event: &MouseMoveEvent, phase, window, cx| {
+                if !phase.bubble() || resizing.get() != Some(placement) {
+                    return;
+                }
+                if event.pressed_button != Some(MouseButton::Left) {
+                    resizing.set(None);
+                    window.refresh();
+                    return;
+                }
+                dock.resize_to(event.position, window, cx);
+            }
+        });
+        window.on_mouse_event({
+            let resizing = self.resizing.clone();
+            move |_: &MouseUpEvent, phase, window, _| {
+                if !phase.bubble() || resizing.get() != Some(placement) {
+                    return;
+                }
+                resizing.set(None);
+                window.refresh();
+            }
+        });
     }
 }
 
@@ -35,12 +169,29 @@ impl DockAreaRenderer for WorkbenchDockSkin {
         self.inner.closed_dock_extent(placement)
     }
 
+    /// Outer padding keeps EVERY panel's bottom & right rounded corners 100% inside viewport bounds.
     fn frame(&self, _: &mut Window, cx: &mut App) -> Stateful<Div> {
-        div().id("dock-area").bg(cx.theme().background)
+        let (gap_px, gapped) = {
+            let st = self.store.read(cx);
+            (st.prefs.dock_gap_px, st.prefs.gapped_mode)
+        };
+        let edge = if gapped { (gap_px * 0.5).clamp(2.0, 8.0) } else { 0.0 };
+        div()
+            .id("dock-area")
+            .bg(cx.theme().background)
+            .when(gapped, |el| el.pt(px(edge)).pb(px(edge)).pr(px(edge)))
     }
 
     fn center_frame(&self, _: &mut Window, cx: &mut App) -> Stateful<Div> {
-        div().id("dock-area-center").bg(cx.theme().background)
+        let (gap_px, gapped) = {
+            let st = self.store.read(cx);
+            (st.prefs.dock_gap_px, st.prefs.gapped_mode)
+        };
+        let half = if gapped { (gap_px * 0.5).clamp(2.0, 8.0) } else { 0.0 };
+        div()
+            .id("dock-area-center")
+            .bg(cx.theme().background)
+            .when(gapped, |el| el.pl(px(half)).pr(px(half)))
     }
 
     fn split_frame(&self, node: NodeId, _: Axis, _: &mut Window, cx: &mut App) -> Stateful<Div> {
@@ -49,62 +200,65 @@ impl DockAreaRenderer for WorkbenchDockSkin {
             .bg(cx.theme().background)
     }
 
-    /// Completely invisible at rest; reveals a crisp glowing accent bar across a zero-footprint 10px hit zone on hover/drag.
     fn render_split_handle(
         &self,
         handle: &ResizeHandleContext,
         _: &mut Window,
         cx: &mut App,
     ) -> Option<AnyElement> {
-        let state = handle.state();
-        let active = !matches!(state, ResizeHandleState::Idle);
-        let color = if active {
-            cx.theme().ring
-        } else {
-            Hsla::from(rgba(0x00000000))
-        };
-        let thickness = match state {
-            ResizeHandleState::Dragging | ResizeHandleState::Pressed => 3.0,
-            ResizeHandleState::Hovered => 2.0,
-            ResizeHandleState::Idle => 0.0,
-        };
-        let is_horiz = handle.axis() == Axis::Horizontal;
-        let hit = if is_horiz {
-            div()
-                .flex_none()
-                .w(px(10.))
-                .h_full()
-                .ml(px(-5.))
-                .mr(px(-5.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_col_resize()
-                .child(div().w(px(thickness)).h_full().bg(color).rounded_full())
-        } else {
-            div()
-                .flex_none()
-                .h(px(10.))
-                .w_full()
-                .mt(px(-5.))
-                .mb(px(-5.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_row_resize()
-                .child(div().h(px(thickness)).w_full().bg(color).rounded_full())
-        };
-        Some(hit.into_any_element())
+        render_invisible_handle(handle, cx)
     }
 
+    /// Custom dock wrapper: padding-based gaps + completely invisible resting resize handles (zero stray lines!).
     fn render_dock(
         &self,
         dock: &DockContext,
         content: AnyElement,
-        window: &mut Window,
+        _: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
-        self.inner.render_dock(dock, content, window, cx)
+        let (gap_px, gapped) = {
+            let st = self.store.read(cx);
+            (st.prefs.dock_gap_px, st.prefs.gapped_mode)
+        };
+        let half = if gapped { (gap_px * 0.5).clamp(2.0, 8.0) } else { 0.0 };
+        let full = if gapped { gap_px.clamp(4.0, 14.0) } else { 0.0 };
+        let placement = dock.placement();
+        let id = match placement {
+            DockPlacement::Left => "wb-resize-left",
+            DockPlacement::Right => "wb-resize-right",
+            DockPlacement::Bottom => "wb-resize-bottom",
+            DockPlacement::Center => "wb-resize-center",
+        };
+        let edge = match placement {
+            DockPlacement::Left => HandleEdge::Trailing,
+            _ => HandleEdge::Leading,
+        };
+        let resizing = self.resizing_dock.clone();
+
+        let handle = resize_handle(id, placement.axis())
+            .inside(edge)
+            .with_appearance(Rc::new(|ctx, _, cx| render_invisible_handle(ctx, cx)))
+            .on_drag(DockResizePayload, move |info, _, _, cx| {
+                cx.stop_propagation();
+                resizing.set(Some(placement));
+                cx.new(|_| info.clone())
+            });
+
+        div()
+            .flex()
+            .size_full()
+            .relative()
+            .when(gapped && placement == DockPlacement::Left, |el| el.pr(px(half)))
+            .when(gapped && placement == DockPlacement::Right, |el| el.pl(px(half)))
+            .when(gapped && placement == DockPlacement::Bottom, |el| el.pt(px(full)))
+            .child(content)
+            .child(handle)
+            .child(InvisibleDockResizeTracker {
+                dock: dock.clone(),
+                resizing: self.resizing_dock.clone(),
+            })
+            .into_any_element()
     }
 
     fn build_placeholder(
@@ -172,7 +326,6 @@ fn tab_label(panel: &Arc<dyn BasePanelView>, window: &mut Window, cx: &mut App) 
     }
 }
 
-/// Cubic Bézier quarter-circle arc helper.
 fn quarter_circle_to(
     path: &mut PathBuilder,
     from: Point<Pixels>,
@@ -183,9 +336,6 @@ fn quarter_circle_to(
     path.cubic_bezier_to(to, from + (corner - from) * K, to + (corner - to) * K);
 }
 
-/// Paints a flush full-height active tab inside `[0, width] x [0, height]` with concave
-/// bottom flares curving outward straight into the 1px horizontal baseline under inactive tabs.
-/// Zero negative overhang => never clipped by horizontal scrolling and never overlapped by neighbors!
 fn active_tab_curve_shape(is_first: bool, curve: Pixels, bg: Hsla, line_col: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
@@ -203,7 +353,6 @@ fn active_tab_curve_shape(is_first: bool, curve: Pixels, bg: Hsla, line_col: Hsl
                 return;
             }
 
-            // Fill active tab body matching panel surface below
             let mut fill = PathBuilder::fill();
             if is_first {
                 fill.move_to(point(left, bottom));
@@ -226,7 +375,6 @@ fn active_tab_curve_shape(is_first: bool, curve: Pixels, bg: Hsla, line_col: Hsl
                 window.paint_path(path, bg);
             }
 
-            // Crisp continuous 1px curve wall meeting the top panel border and bottom baseline
             let mut stroke = PathBuilder::stroke(px(1.));
             if !is_first {
                 stroke.move_to(point(left, y_base));
@@ -246,21 +394,17 @@ fn active_tab_curve_shape(is_first: bool, curve: Pixels, bg: Hsla, line_col: Hsl
 }
 
 impl TabGroupRenderer for WorkbenchTabGroupSkin {
-    /// Uniform crisp rounded outer panel frame wrapping tab bar + body together.
+    /// Zero margin here because base applies `.size_full()` onto this element.
+    /// All outer gaps are handled via padding on `frame`, `center_frame`, and `render_dock`,
+    /// so ALL 4 rounded corners and ALL 4 borders remain 100% intact and unclipped!
     fn frame(&self, group: &TabGroupContext, _: &mut Window, cx: &mut App) -> Stateful<Div> {
-        let (radius, gap_px, gapped, show_act) = {
+        let (radius, gapped, show_act) = {
             let st = self.store.read(cx);
-            (
-                st.prefs.radius_px,
-                st.prefs.dock_gap_px,
-                st.prefs.gapped_mode,
-                st.prefs.show_activity_bar,
-            )
+            (st.prefs.radius_px, st.prefs.gapped_mode, st.prefs.show_activity_bar)
         };
         let is_left_sb = is_primary_sidebar_group(group, cx);
         let slot = group_slot_name(group, cx);
         let border_col = cx.theme().border;
-        let gap_half = if gapped { gap_px * 0.5 } else { 0.0 };
         let r = px(radius.clamp(0.0, 12.0));
         let node_id = group.node().as_u64();
 
@@ -268,19 +412,14 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
             .id(("wb-tab-group", node_id))
             .bg(cx.theme().secondary)
             .when(is_left_sb && show_act, |el| {
-                // Fuse seamlessly onto the right edge of the Activity Bar with zero dividing line
-                el.when(gapped, |e| {
-                    e.my(px(gap_half))
-                        .mr(px(gap_half))
-                        .rounded_r(r)
-                })
-                .border_t_1()
-                .border_r_1()
-                .border_b_1()
-                .border_color(border_col)
+                el.when(gapped, |e| e.rounded_r(r))
+                    .border_t_1()
+                    .border_r_1()
+                    .border_b_1()
+                    .border_color(border_col)
             })
             .when(!(is_left_sb && show_act), |el| {
-                el.when(gapped, |e| e.m(px(gap_half)).rounded(r))
+                el.when(gapped, |e| e.rounded(r))
                     .border_1()
                     .border_color(border_col)
             })
@@ -307,11 +446,6 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
         div().id("wb-tab-content-frame").min_h_0().size_full()
     }
 
-    /// Renders a clean 34px flush tab header strip matching the target reference:
-    /// - Active tab runs flush to top panel border and curves outward smoothly into the baseline
-    /// - Zero bottom border beneath active tab (opens seamlessly into body)
-    /// - Faint short centered separator only between adjacent inactive tabs
-    /// - Close buttons visible on active tab; hover-only on inactive tabs
     fn render_tab_bar(
         &self,
         group: &TabGroupContext,
@@ -410,7 +544,7 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
                         .when(!is_active, |e| {
                             e.border_color(Hsla::from(rgba(0x00000000)))
                                 .text_color(muted)
-                                .hover(|s| s.text_color(fg).bg(cx.theme().elevated_or_muted()))
+                                .hover(|s| s.text_color(fg).bg(cx.theme().muted.opacity(0.6)))
                         })
                 })
                 .on_click(move |_, window, cx| g_sel.select_tab(ix, window, cx))
@@ -544,15 +678,5 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
             .overflow_hidden()
             .child(panel)
             .into_any_element()
-    }
-}
-
-trait ThemeMutedExt {
-    fn elevated_or_muted(&self) -> Hsla;
-}
-
-impl ThemeMutedExt for gpui_kit::component::Theme {
-    fn elevated_or_muted(&self) -> Hsla {
-        self.muted.opacity(0.6)
     }
 }

@@ -752,7 +752,7 @@ impl WorkbenchShell {
         };
         let left_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Left);
         let gapped = prefs.gapped_mode;
-        let gap_half = if gapped { prefs.dock_gap_px * 0.5 } else { 0.0 };
+        let gap_half = if gapped { (prefs.dock_gap_px * 0.5).clamp(2.0, 8.0) } else { 0.0 };
         let radius = prefs.radius_px;
         let _ring_px = prefs.focus_ring_px;
         let border_col = cx.theme().border;
@@ -780,11 +780,14 @@ impl WorkbenchShell {
                     .h_full()
                     .bg(bg)
                     .when(left_open, |el| {
-                        el.when(gapped, |e| e.rounded_l(px(radius.clamp(0.0, 12.0))))
+                        el.relative()
+                            .when(gapped, |e| e.rounded_l(px(radius.clamp(0.0, 12.0))))
                             .border_t_1()
                             .border_l_1()
                             .border_b_1()
                             .border_color(border_col)
+                            // Clean vertical separator between Activity Bar and extending Side Bar panel
+                            .child(div().absolute().top_0().bottom_0().right_0().w(px(1.)).bg(border_col))
                     })
                     .when(!left_open, |el| {
                         el.when(gapped, |e| e.rounded(px(radius.clamp(0.0, 12.0))))
