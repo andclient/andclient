@@ -1,0 +1,9 @@
+/target
+/dist
+.DS_Store
+*.log
+*.tmp
+*.db-journal
+*.db-wal
+*.db-shm
+docks.json

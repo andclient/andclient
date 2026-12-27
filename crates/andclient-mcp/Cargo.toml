@@ -1,0 +1,10 @@
+[package]
+name = "andclient-mcp"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+andclient-core.workspace = true
+andclient-drivers.workspace = true
+serde_json.workspace = true

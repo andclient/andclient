@@ -1,0 +1,510 @@
+//! Core models, SQL safety guards, filter query builders, exporters, persistence, and memory diagnostics.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use sysinfo::{Pid, ProcessesToUpdate, System};
+use thiserror::Error;
+use uuid::Uuid;
+
+#[derive(Debug, Error)]
+pub enum CoreError {
+    #[error("connection error: {0}")]
+    Connection(String),
+    #[error("query error: {0}")]
+    Query(String),
+    #[error("blocked by read-only mode: {0}")]
+    ReadOnly(String),
+    #[error("invalid input: {0}")]
+    Invalid(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum EngineKind {
+    Sqlite,
+    Postgres,
+    Mysql,
+    Redis,
+    Valkey,
+    Clickhouse,
+    HttpApi,
+}
+
+impl EngineKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sqlite => "SQLite",
+            Self::Postgres => "PostgreSQL",
+            Self::Mysql => "MySQL / MariaDB",
+            Self::Redis => "Redis",
+            Self::Valkey => "Valkey",
+            Self::Clickhouse => "ClickHouse",
+            Self::HttpApi => "HTTP API",
+        }
+    }
+
+    pub fn default_port(self) -> Option<u16> {
+        match self {
+            Self::Postgres => Some(5432),
+            Self::Mysql => Some(3306),
+            Self::Redis | Self::Valkey => Some(6379),
+            Self::Clickhouse => Some(8123),
+            Self::Sqlite | Self::HttpApi => None,
+        }
+    }
+
+    pub fn is_sql(self) -> bool {
+        matches!(self, Self::Sqlite | Self::Postgres | Self::Mysql | Self::Clickhouse)
+    }
+
+    pub fn quote_ident(self, name: &str) -> String {
+        match self {
+            Self::Mysql => format!("`{}`", name.replace('`', "``")),
+            _ => format!("\"{}\"", name.replace('"', "\"\"")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnProfile {
+    pub id: String,
+    pub name: String,
+    pub engine: EngineKind,
+    pub host: String,
+    pub port: Option<u16>,
+    pub database: String,
+    pub username: String,
+    #[serde(default)]
+    pub password: String,
+    #[serde(default)]
+    pub file_path: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub use_tls: bool,
+    #[serde(default)]
+    pub read_only: bool,
+}
+
+impl ConnProfile {
+    pub fn sqlite(name: impl Into<String>, file_path: impl Into<String>) -> Self {
+        Self {
+            id: format!("c_{}", Uuid::new_v4().simple()),
+            name: name.into(),
+            engine: EngineKind::Sqlite,
+            host: String::new(),
+            port: None,
+            database: "main".to_string(),
+            username: String::new(),
+            password: String::new(),
+            file_path: file_path.into(),
+            url: String::new(),
+            use_tls: false,
+            read_only: false,
+        }
+    }
+
+    pub fn endpoint_label(&self) -> String {
+        match self.engine {
+            EngineKind::Sqlite => self.file_path.clone(),
+            EngineKind::HttpApi | EngineKind::Clickhouse => self.url.clone(),
+            _ => format!("{}:{}", self.host, self.port.unwrap_or_else(|| self.engine.default_port().unwrap_or(0))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum CellValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Text(String),
+    Bytes(Vec<u8>),
+    Json(Value),
+}
+
+impl CellValue {
+    pub fn display(&self) -> String {
+        match self {
+            Self::Null => "NULL".to_string(),
+            Self::Bool(b) => b.to_string(),
+            Self::Int(i) => i.to_string(),
+            Self::Float(f) => format!("{f}"),
+            Self::Text(s) => s.clone(),
+            Self::Bytes(b) => format!("0x{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+            Self::Json(v) => v.to_string(),
+        }
+    }
+
+    pub fn to_json(&self) -> Value {
+        match self {
+            Self::Null => Value::Null,
+            Self::Bool(b) => Value::Bool(*b),
+            Self::Int(i) => Value::Number((*i).into()),
+            Self::Float(f) => serde_json::Number::from_f64(*f).map(Value::Number).unwrap_or(Value::Null),
+            Self::Text(s) => Value::String(s.clone()),
+            Self::Bytes(_b) => Value::String(self.display()),
+            Self::Json(v) => v.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnInfo {
+    pub name: String,
+    pub data_type: String,
+    pub nullable: bool,
+    pub primary_key: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableInfo {
+    pub schema: String,
+    pub name: String,
+    pub kind: String,
+    pub row_estimate: Option<i64>,
+    pub columns: Vec<ColumnInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryResult {
+    pub columns: Vec<ColumnInfo>,
+    pub rows: Vec<Vec<CellValue>>,
+    pub affected_rows: Option<u64>,
+    pub elapsed_ms: u64,
+    pub executed_sql: String,
+}
+
+impl QueryResult {
+    pub fn empty(sql: impl Into<String>) -> Self {
+        Self {
+            columns: Vec::new(),
+            rows: Vec::new(),
+            affected_rows: None,
+            elapsed_ms: 0,
+            executed_sql: sql.into(),
+        }
+    }
+
+    pub fn row_as_json(&self, row_ix: usize) -> Value {
+        let mut map = serde_json::Map::new();
+        if let Some(row) = self.rows.get(row_ix) {
+            for (ci, col) in self.columns.iter().enumerate() {
+                map.insert(col.name.clone(), row.get(ci).map(CellValue::to_json).unwrap_or(Value::Null));
+            }
+        }
+        Value::Object(map)
+    }
+
+    pub fn to_json_pretty(&self) -> String {
+        let docs: Vec<Value> = (0..self.rows.len()).map(|i| self.row_as_json(i)).collect();
+        serde_json::to_string_pretty(&docs).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    pub fn to_delimited(&self, delim: char) -> String {
+        let esc = |s: &str| {
+            if s.contains(delim) || s.contains('"') || s.contains('\n') {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            } else {
+                s.to_string()
+            }
+        };
+        let mut out = String::new();
+        out.push_str(&self.columns.iter().map(|c| esc(&c.name)).collect::<Vec<_>>().join(&delim.to_string()));
+        out.push('\n');
+        for row in &self.rows {
+            let line = row
+                .iter()
+                .map(|c| match c {
+                    CellValue::Null => String::new(),
+                    other => esc(&other.display()),
+                })
+                .collect::<Vec<_>>()
+                .join(&delim.to_string());
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
+    }
+
+    pub fn to_sql_inserts(&self, table: &str, engine: EngineKind) -> String {
+        let cols = self.columns.iter().map(|c| engine.quote_ident(&c.name)).collect::<Vec<_>>().join(", ");
+        let tbl = engine.quote_ident(table);
+        let mut out = String::new();
+        for row in &self.rows {
+            let vals = row
+                .iter()
+                .map(|c| match c {
+                    CellValue::Null => "NULL".to_string(),
+                    CellValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+                    CellValue::Int(i) => i.to_string(),
+                    CellValue::Float(f) => format!("{f}"),
+                    CellValue::Text(s) => format!("'{}'", s.replace('\'', "''")),
+                    CellValue::Json(v) => format!("'{}'", v.to_string().replace('\'', "''")),
+                    CellValue::Bytes(b) => format!("X'{}'", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("INSERT INTO {tbl} ({cols}) VALUES ({vals});\n"));
+        }
+        out
+    }
+}
+
+/// Builds a safe paginated SELECT query with optional `WHERE` and `ORDER BY` clauses.
+pub fn build_table_query(
+    engine: EngineKind,
+    schema: &str,
+    table: &str,
+    where_clause: &str,
+    order_by: &str,
+    limit: usize,
+    offset: usize,
+) -> String {
+    let target = if schema.is_empty() || schema == "main" {
+        engine.quote_ident(table)
+    } else {
+        format!("{}.{}", engine.quote_ident(schema), engine.quote_ident(table))
+    };
+    let mut sql = format!("SELECT * FROM {target}");
+    let w = where_clause.trim().trim_start_matches("WHERE").trim_start_matches("where").trim();
+    if !w.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(w);
+    }
+    let o = order_by.trim().trim_start_matches("ORDER BY").trim_start_matches("order by").trim();
+    if !o.is_empty() {
+        sql.push_str(" ORDER BY ");
+        sql.push_str(o);
+    }
+    sql.push_str(&format!(" LIMIT {limit} OFFSET {offset}"));
+    sql
+}
+
+pub fn split_sql_statements(sql: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut chars = sql.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_line_comment = false;
+
+    while let Some(c) = chars.next() {
+        if in_line_comment {
+            cur.push(c);
+            if c == '\n' {
+                in_line_comment = false;
+            }
+            continue;
+        }
+        if in_single {
+            cur.push(c);
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_single = false;
+                }
+            }
+            continue;
+        }
+        if in_double {
+            cur.push(c);
+            if c == '"' {
+                if chars.peek() == Some(&'"') {
+                    cur.push(chars.next().unwrap());
+                } else {
+                    in_double = false;
+                }
+            }
+            continue;
+        }
+        if c == '-' && chars.peek() == Some(&'-') {
+            cur.push(c);
+            cur.push(chars.next().unwrap());
+            in_line_comment = true;
+        } else if c == '\'' {
+            cur.push(c);
+            in_single = true;
+        } else if c == '"' {
+            cur.push(c);
+            in_double = true;
+        } else if c == ';' {
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                out.push(trimmed.to_string());
+            }
+            cur.clear();
+        } else {
+            cur.push(c);
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+pub fn ensure_read_only_sql(sql: &str) -> Result<(), CoreError> {
+    for stmt in split_sql_statements(sql) {
+        let mut s = stmt.trim();
+        while let Some(rest) = s.strip_prefix("--") {
+            s = rest.split_once('\n').map(|(_, r)| r.trim()).unwrap_or("");
+        }
+        let first = s
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        if !matches!(first.as_str(), "" | "SELECT" | "WITH" | "EXPLAIN" | "SHOW" | "DESCRIBE" | "DESC" | "PRAGMA") {
+            return Err(CoreError::ReadOnly(format!("statement starting with {first} is blocked")));
+        }
+    }
+    Ok(())
+}
+
+pub fn redact_secrets(text: &str) -> String {
+    let re_home = regex::Regex::new(r"/(?:Users|home)/[^/\s]+").unwrap();
+    let re_pw = regex::Regex::new(r"(?i)(password|secret|token|api[_-]?key)\s*[:=]\s*[^\s,;]+").unwrap();
+    let step1 = re_home.replace_all(text, "<home>");
+    re_pw.replace_all(&step1, "$1=<redacted>").into_owned()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum DensityPreset {
+    Compact,
+    #[default]
+    Normal,
+    Relaxed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum KeymapPreset {
+    #[default]
+    Standard,
+    VsCode,
+    Zed,
+    DataGrip,
+    DBeaver,
+}
+
+impl KeymapPreset {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::VsCode => "VS Code",
+            Self::Zed => "Zed",
+            Self::DataGrip => "DataGrip",
+            Self::DBeaver => "DBeaver",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UiPreferences {
+    pub onboarding_done: bool,
+    pub dark_mode: bool,
+    pub theme_name: String,
+    pub density: DensityPreset,
+    pub radius_px: f32,
+    pub font_size_px: f32,
+    pub ui_font: String,
+    pub mono_font: String,
+    pub keymap: KeymapPreset,
+    pub developer_mode: bool,
+    pub crash_reports_enabled: bool,
+    pub telemetry_enabled: bool,
+    pub marketplace_url: String,
+    pub release_manifest_url: String,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            onboarding_done: false,
+            dark_mode: true,
+            theme_name: "Default Dark".to_string(),
+            density: DensityPreset::Normal,
+            radius_px: 6.0,
+            font_size_px: 13.0,
+            ui_font: ".SystemUIFont".to_string(),
+            mono_font: "Menlo".to_string(),
+            keymap: KeymapPreset::Standard,
+            developer_mode: false,
+            crash_reports_enabled: true,
+            telemetry_enabled: false,
+            marketplace_url: "https://aaclient.cc.cd/api/v1/marketplace".to_string(),
+            release_manifest_url: "https://aaclient.cc.cd/release-manifest.json".to_string(),
+        }
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    directories::ProjectDirs::from("cd", "cc.aaclient", "andclient")
+        .map(|d| d.config_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(".andclient"))
+}
+
+pub fn data_dir() -> PathBuf {
+    directories::ProjectDirs::from("cd", "cc.aaclient", "andclient")
+        .map(|d| d.data_local_dir().to_path_buf())
+        .unwrap_or_else(|| PathBuf::from(".andclient/data"))
+}
+
+pub fn load_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), CoreError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub fn process_rss_mb() -> f64 {
+    let mut sys = System::new();
+    let pid = Pid::from_u32(std::process::id());
+    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
+    sys.process(pid).map(|p| p.memory() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct MarketplacePackage {
+    pub id: String,
+    pub kind: String,
+    pub name: String,
+    pub description: String,
+    pub author: String,
+    pub repo_url: String,
+    pub latest_version: String,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub downloads: u64,
+    #[serde(default)]
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReleaseManifest {
+    pub version: String,
+    pub tag_name: String,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub assets: serde_json::Map<String, Value>,
+}

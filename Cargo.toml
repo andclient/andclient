@@ -1,0 +1,46 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/andclient-core",
+    "crates/andclient-drivers",
+    "crates/andclient-mcp",
+    "crates/andclient-app",
+]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+andclient-core = { path = "crates/andclient-core" }
+andclient-drivers = { path = "crates/andclient-drivers" }
+andclient-mcp = { path = "crates/andclient-mcp" }
+
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+directories = "6"
+gpui-kit = { version = "1.1.0", features = ["tree-sitter-sql", "syntect"] }
+parking_lot = "0.12"
+regex = "1"
+rusqlite = { version = "0.37", features = ["bundled", "chrono", "serde_json"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
+tokio-postgres = { version = "0.7", features = ["with-chrono-0_4", "with-serde_json-1"] }
+tokio-postgres-rustls = { version = "0.14", features = ["ring", "webpki-roots"] }
+mysql_async = { version = "0.36", default-features = false, features = ["default-rustls-ring", "chrono"] }
+redis = { version = "0.32", features = ["tokio-comp", "tokio-rustls-comp"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sysinfo = { version = "0.35", default-features = false, features = ["system"] }
+thiserror = "2"
+ureq = { version = "3", default-features = false, features = ["rustls", "json", "gzip"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

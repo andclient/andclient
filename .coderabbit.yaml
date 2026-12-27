@@ -1,0 +1,16 @@
+language: en-US
+reviews:
+  profile: assertive
+  auto_review:
+    enabled: true
+    drafts: false
+    base_branches:
+      - main
+      - dev
+  path_instructions:
+    - path: "crates/**/*.rs"
+      instructions: "Focus on safety, zero secret leaks, SQL injection protection, read-only guardrails, and keeping memory under 200 MB RSS."
+    - path: ".github/workflows/*.yml"
+      instructions: "Verify least-privilege permissions and reproducible cross-platform release builds."
+chat:
+  auto_reply: true

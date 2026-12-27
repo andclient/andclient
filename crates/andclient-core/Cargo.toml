@@ -1,0 +1,14 @@
+[package]
+name = "andclient-core"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+directories.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sysinfo.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
