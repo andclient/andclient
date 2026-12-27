@@ -102,13 +102,13 @@ impl Render for WelcomePanel {
             .size_full()
             .overflow_y_scroll()
             .bg(card)
-            .p_10()
+            .p_7()
             .items_center()
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(940.))
-                    .gap_8()
+                    .max_w(px(920.))
+                    .gap_5()
                     .child(
                         v_flex()
                             .gap_1p5()
@@ -155,8 +155,9 @@ impl Render for WelcomePanel {
                                         h_flex()
                                             .justify_between()
                                             .items_center()
-                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(format!("Quick Start & Packages ({} ext · {} drv · {} thm)", counts.0, counts.1, counts.2)))
-                                            .child(Button::new("wl-mkt-more").icon(LucideIcon::Download).label("Marketplace").with_size(ctrl_sz).ghost().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".to_string()))))),
+                                            .gap_2()
+                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).truncate().child(format!("Quick Start ({} ext · {} drv)", counts.0, counts.1)))
+                                            .child(Button::new("wl-mkt-more").icon(LucideIcon::Download).label("Marketplace").xsmall().ghost().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".to_string()))))),
                                     )
                                     .child(
                                         v_flex()
@@ -200,15 +201,15 @@ impl Render for WelcomePanel {
                                     ),
                             ),
                     )
-                    // Footer appearance & keymap strip
+                    // Footer appearance & keymap strip (two clean rows so nothing clips!)
                     .child(
                         v_flex()
-                            .pt_4()
-                            .gap_2p5()
-                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("COLOR THEME & KEYMAP PROFILE"))
+                            .pt_2()
+                            .gap_2()
+                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("COLOR THEME"))
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .gap_1p5()
                                     .flex_wrap()
                                     .items_center()
                                     .children([
@@ -223,7 +224,7 @@ impl Render for WelcomePanel {
                                         Button::new(SharedString::from(format!("wl-th-{preset}")))
                                             .icon(icon)
                                             .label(short)
-                                            .with_size(ctrl_sz)
+                                            .xsmall()
                                             .when(active, |b| b.primary())
                                             .when(!active, |b| b.ghost())
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -241,8 +242,14 @@ impl Render for WelcomePanel {
                                                 cx.emit(WorkbenchActionEvent::PreferencesChanged);
                                             }))
                                     }))
-                                    .child(Button::new("wl-more-themes").label("All Themes...").with_size(ctrl_sz).ghost().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSettings { section: Some("themes".into()) }))))
-                                    .child(div().w(px(1.)).h(px(18.)).bg(cx.theme().border))
+                                    .child(Button::new("wl-more-themes").label("All Themes...").xsmall().ghost().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSettings { section: Some("themes".into()) })))),
+                            )
+                            .child(div().pt_1().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("KEYMAP PROFILE"))
+                            .child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .items_center()
                                     .children([
                                         KeymapPreset::Standard,
                                         KeymapPreset::Classic,
@@ -253,7 +260,7 @@ impl Render for WelcomePanel {
                                         let selected = prefs.keymap == kp;
                                         Button::new(SharedString::from(format!("wl-kp-{}", kp.label())))
                                             .label(kp.label())
-                                            .with_size(ctrl_sz)
+                                            .xsmall()
                                             .when(selected, |b| b.primary())
                                             .when(!selected, |b| b.ghost())
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -309,8 +316,8 @@ impl TableBrowserPanel {
             .setting_string("dbclient.defaultLimit", "200")
             .parse::<usize>()
             .unwrap_or(200);
-        let where_input = cx.new(|cx| InputState::new(window, cx).placeholder("WHERE clause (e.g. status = 'paid' AND total_cents > 10000)"));
-        let order_input = cx.new(|cx| InputState::new(window, cx).placeholder("ORDER BY (e.g. id DESC)"));
+        let where_input = cx.new(|cx| InputState::new(window, cx).placeholder("WHERE status = 'paid'"));
+        let order_input = cx.new(|cx| InputState::new(window, cx).placeholder("ORDER BY id DESC"));
         let json_editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("json".to_string())
@@ -464,7 +471,7 @@ impl Render for TableBrowserPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let density = self.store.read(cx).prefs.density;
         let ctrl_sz = control_size(density);
-        let border = cx.theme().border;
+        let _border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let bar_bg = cx.theme().tab_bar;
 
@@ -481,8 +488,8 @@ impl Render for TableBrowserPanel {
                     .items_center()
                     .flex_wrap()
                     .child(Icon::new(LucideIcon::Funnel).small().text_color(muted))
-                    .child(div().flex_1().min_w(px(220.)).px_1p5().rounded_md().border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.where_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
-                    .child(div().w(px(200.)).min_w(px(140.)).px_1p5().rounded_md().border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.order_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
+                    .child(div().flex_1().min_w(px(230.)).px_2().rounded_sm().border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.where_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
+                    .child(div().w(px(195.)).min_w(px(150.)).px_2().rounded_sm().border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.order_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
                     .child(
                         Button::new("tbl-apply")
                             .icon(LucideIcon::Play)
@@ -548,6 +555,7 @@ impl Render for TableBrowserPanel {
                                     .tooltip("View as spreadsheet grid")
                                     .with_size(ctrl_sz)
                                     .when(!self.json_mode, |b| b.primary())
+                                    .when(self.json_mode, |b| b.ghost())
                                     .on_click(cx.listener(|this, _, _, cx| { this.json_mode = false; cx.notify(); })),
                             )
                             .child(
@@ -557,9 +565,9 @@ impl Render for TableBrowserPanel {
                                     .tooltip("View as formatted selectable JSON")
                                     .with_size(ctrl_sz)
                                     .when(self.json_mode, |b| b.primary())
+                                    .when(!self.json_mode, |b| b.ghost())
                                     .on_click(cx.listener(|this, _, _, cx| { this.json_mode = true; cx.notify(); })),
                             )
-                            .child(div().w(px(1.)).h(px(18.)).bg(border))
                             .child(
                                 Button::new("tbl-copy-csv")
                                     .icon(LucideIcon::Copy)
@@ -644,7 +652,7 @@ impl Render for TableBrowserPanel {
                 div().flex_1().min_h_0().size_full().child(if self.json_mode {
                     Editor::new(&self.json_editor).size_full().readonly(true).bordered(false).into_any_element()
                 } else {
-                    DataTable::new(&self.table_state).stripe(true).bordered(true).into_any_element()
+                    DataTable::new(&self.table_state).stripe(false).bordered(false).into_any_element()
                 }),
             )
     }
@@ -800,7 +808,7 @@ impl Render for SqlConsolePanel {
                                     .icon(LucideIcon::Play)
                                     .label("Run")
                                     .tooltip("Execute SQL query")
-                                    .primary()
+                                    .outline()
                                     .with_size(ctrl_sz)
                                     .on_click(cx.listener(|this, _, window, cx| this.run_sql(window, cx))),
                             )
@@ -808,14 +816,16 @@ impl Render for SqlConsolePanel {
                                 Button::new("sql-mode-tbl")
                                     .label("Table")
                                     .with_size(ctrl_sz)
-                                    .when(!self.json_mode, |b| b.primary())
+                                    .when(!self.json_mode, |b| b.outline())
+                                    .when(self.json_mode, |b| b.ghost())
                                     .on_click(cx.listener(|this, _, _, cx| { this.json_mode = false; cx.notify(); })),
                             )
                             .child(
                                 Button::new("sql-mode-json")
                                     .label("JSON")
                                     .with_size(ctrl_sz)
-                                    .when(self.json_mode, |b| b.primary())
+                                    .when(self.json_mode, |b| b.outline())
+                                    .when(!self.json_mode, |b| b.ghost())
                                     .on_click(cx.listener(|this, _, _, cx| { this.json_mode = true; cx.notify(); })),
                             )
                             .child(
@@ -842,6 +852,22 @@ impl Render for SqlConsolePanel {
             .child(
                 div().flex_1().min_h_0().size_full().child(
                     v_resizable("sql-split")
+                        .with_handle_appearance(std::rc::Rc::new(|handle, _, cx| {
+                            let active = !matches!(handle.state(), gpui_kit::base::ResizeHandleState::Idle);
+                            Some(
+                                div()
+                                    .flex_none()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .mt(px(-3.))
+                                    .mb(px(-3.))
+                                    .cursor_row_resize()
+                                    .flex()
+                                    .items_center()
+                                    .child(div().w_full().h(px(if active { 2.0 } else { 0.0 })).bg(cx.theme().ring))
+                                    .into_any_element(),
+                            )
+                        }))
                         .child(
                             resizable_panel()
                                 .size(px(220.))
@@ -863,7 +889,7 @@ impl Render for SqlConsolePanel {
                             } else if self.json_mode {
                                 Editor::new(&self.json_editor).size_full().readonly(true).bordered(false).into_any_element()
                             } else {
-                                DataTable::new(&self.table_state).stripe(true).bordered(true).into_any_element()
+                                DataTable::new(&self.table_state).stripe(false).bordered(false).into_any_element()
                             })),
                         ),
                 ),
@@ -1056,6 +1082,22 @@ impl Render for ApiClientPanel {
             .child(
                 div().flex_1().min_h_0().size_full().child(
                     v_resizable("api-split")
+                        .with_handle_appearance(std::rc::Rc::new(|handle, _, cx| {
+                            let active = !matches!(handle.state(), gpui_kit::base::ResizeHandleState::Idle);
+                            Some(
+                                div()
+                                    .flex_none()
+                                    .w_full()
+                                    .h(px(6.))
+                                    .mt(px(-3.))
+                                    .mb(px(-3.))
+                                    .cursor_row_resize()
+                                    .flex()
+                                    .items_center()
+                                    .child(div().w_full().h(px(if active { 2.0 } else { 0.0 })).bg(cx.theme().ring))
+                                    .into_any_element(),
+                            )
+                        }))
                         .child(
                             resizable_panel().size(px(160.)).child(div().size_full().child(Editor::new(&self.body_editor).size_full().bordered(false))),
                         )

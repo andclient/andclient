@@ -6,6 +6,7 @@ use gpui_kit::component::{
     table::{Column, ColumnSort, TableDelegate, TableState},
     *,
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 pub struct ResultTableDelegate {
@@ -121,6 +122,7 @@ impl TableDelegate for ResultTableDelegate {
             return div().into_any_element();
         };
         let dtype = col.data_type.to_ascii_lowercase();
+        let show_type = !dtype.is_empty() && dtype != "value";
         h_flex()
             .w_full()
             .gap_1p5()
@@ -133,13 +135,15 @@ impl TableDelegate for ResultTableDelegate {
                     .truncate()
                     .child(col.name.clone()),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .font_family(cx.theme().mono_font_family.clone())
-                    .text_color(cx.theme().muted_foreground)
-                    .child(dtype),
-            )
+            .when(show_type, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .font_family(cx.theme().mono_font_family.clone())
+                        .text_color(cx.theme().muted_foreground)
+                        .child(dtype),
+                )
+            })
             .into_any_element()
     }
 

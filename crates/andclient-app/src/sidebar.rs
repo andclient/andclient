@@ -77,17 +77,17 @@ impl PrimarySideBarPanel {
 
     fn header_title(&self, cx: &App) -> (LucideIcon, String) {
         match self.active_container.as_str() {
-            "explorer" => (LucideIcon::FolderTree, "EXPLORER".to_string()),
-            "search" => (LucideIcon::Search, "SEARCH".to_string()),
-            "extensions" => (LucideIcon::Blocks, "EXTENSIONS".to_string()),
+            "explorer" => (LucideIcon::FolderTree, "Explorer".to_string()),
+            "search" => (LucideIcon::Search, "Search".to_string()),
+            "extensions" => (LucideIcon::Blocks, "Extensions".to_string()),
             other => {
                 let st = self.store.read(cx);
                 st.registry
                     .contributed_activities(andclient_core::ActivityLocation::Primary)
                     .into_iter()
                     .find(|a| a.item.id == other)
-                    .map(|a| (resolve_icon(&a.item.icon), a.item.label.to_ascii_uppercase()))
-                    .unwrap_or((LucideIcon::Package, other.to_ascii_uppercase()))
+                    .map(|a| (resolve_icon(&a.item.icon), a.item.label))
+                    .unwrap_or((LucideIcon::Package, other.to_string()))
             }
         }
     }
@@ -103,82 +103,92 @@ impl PrimarySideBarPanel {
         let fg = cx.theme().foreground;
         let hover_bg = cx.theme().list_active;
 
-        // Responsive alignment: centered up to 320px width, left-aligned capped at 260px once wider.
-        let action_btn = |id: &'static str, icon: LucideIcon, label: &'static str, primary: bool, handler: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>| {
-            let btn = Button::new(id)
+        // Clean centered outlined action buttons matching target reference chrome
+        let action_btn = |id: &'static str, label: &'static str, handler: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>| {
+            div()
+                .id(id)
                 .w_full()
-                .icon(icon)
-                .label(label)
-                .with_size(ctrl_sz);
-            let btn = if primary { btn.primary() } else { btn };
-            div().w_full().max_w(px(260.)).child(btn.on_click(handler))
+                .max_w(px(260.))
+                .h(px(30.))
+                .rounded_sm()
+                .bg(cx.theme().background)
+                .border_1()
+                .border_color(border)
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+                .hover(|s| s.border_color(cx.theme().ring).bg(hover_bg.opacity(0.35)))
+                .on_click(handler)
+                .child(label)
         };
 
+        let _ = ctrl_sz;
         v_flex()
             .flex_1()
             .id("sb-explorer-scroll")
             .overflow_y_scroll()
             .p_3()
-            .gap_3p5()
+            .gap_4()
             .child(
                 v_flex()
                     .w_full()
                     .gap_2()
-                    .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("WORKSPACE"))
+                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Workspace"))
                     .child(
                         v_flex()
                             .w_full()
                             .gap_2()
                             .when(wide, |el| el.items_start())
                             .when(!wide, |el| el.items_center())
-                            .child(action_btn("sb-exp-term", LucideIcon::SquareTerminal, "Open Terminal", false, Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTerminal)))))
-                            .child(action_btn("sb-exp-sql", LucideIcon::CodeXml, "New SQL Console", true, Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSqlConsole)))))
-                            .child(action_btn("sb-exp-conn", LucideIcon::Plus, "New Connection", false, Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenNewConnection { initial_driver_id: None })))))
-                            .child(action_btn("sb-exp-ext", LucideIcon::Blocks, "Browse Extensions", false, Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".into()))))))
-                            .child(action_btn("sb-exp-cust", LucideIcon::SlidersHorizontal, "Customize Layout", false, Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenCustomizeLayout))))),
+                            .child(action_btn("sb-exp-conn", "New Connection", Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenNewConnection { initial_driver_id: None })))))
+                            .child(action_btn("sb-exp-sql", "New SQL Console", Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSqlConsole)))))
+                            .child(action_btn("sb-exp-term", "Open Terminal", Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTerminal)))))
+                            .child(action_btn("sb-exp-ext", "Browse Extensions", Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".into()))))))
+                            .child(action_btn("sb-exp-cust", "Customize Layout", Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenCustomizeLayout))))),
                     )
-                    .child(div().text_xs().text_color(muted).child(format!("Active: {} ext · {} drv · {} thm", counts.0, counts.1, counts.2))),
+                    .child(div().text_xs().text_color(muted).child(format!("{} ext · {} drv · {} thm", counts.0, counts.1, counts.2))),
             )
-            .child(div().h(px(1.)).bg(border))
             .child(
                 v_flex()
                     .gap_1()
                     .child(
                         h_flex().px_1().justify_between().items_center()
-                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child(format!("CONNECTIONS ({})", connections.len())))
-                            .child(div().px_1p5().py_0p5().rounded_sm().bg(Hsla::from(rgba(0x4ade8026))).text_xs().text_color(Hsla::from(rgba(0x4ade80ff))).child(format!("{total_sess} active"))),
+                            .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(format!("Connections ({})", connections.len())))
+                            .child(div().text_xs().text_color(muted).child(format!("{total_sess} active"))),
                     )
                     .children(connections.into_iter().map(|c| {
-                        let (tag, tag_fg, tag_bg) = engine_badge(c.engine);
+                        let (tag, _tag_fg, _tag_bg) = engine_badge(c.engine);
                         let cid = c.id.clone();
                         h_flex()
                             .id(SharedString::from(format!("sb-exp-c-{cid}")))
                             .px_2().py_1().gap_2().rounded_md().items_center().cursor_pointer()
                             .hover(|s| s.bg(hover_bg))
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("dbclient-explorer".into()))))
-                            .child(div().px_1().py_0p5().rounded_sm().bg(tag_bg).text_xs().font_weight(FontWeight::BOLD).text_color(tag_fg).child(tag))
+                            .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(muted).child(tag))
                             .child(div().text_xs().text_color(fg).truncate().child(c.name))
                     })),
             )
-            .child(div().h(px(1.)).bg(border))
             .child(
                 v_flex()
                     .gap_1()
-                    .child(div().px_1().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("ACTIVE PACKAGES"))
+                    .child(div().px_1().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Active Packages"))
                     .children(installed.into_iter().map(|p| {
                         let m = p.manifest.clone();
                         let m_id = m.id.clone();
                         let m_icon = resolve_icon(m.display_icon());
                         let m_name = m.name.clone();
-                        let (tint_fg, _) = package_tint(m.kind, &m.id);
                         h_flex()
                             .id(SharedString::from(format!("sb-exp-p-{m_id}")))
                             .px_2().py_1().gap_2().rounded_md().items_center().cursor_pointer()
                             .hover(|s| s.bg(hover_bg))
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenPackageDetail(m.clone()))))
-                            .child(Icon::new(m_icon).xsmall().text_color(tint_fg))
+                            .child(Icon::new(m_icon).xsmall().text_color(muted))
                             .child(div().text_xs().text_color(fg).truncate().flex_1().child(m_name))
-                            .child(div().text_xs().text_color(if p.enabled { Hsla::from(rgba(0x4ade80ff)) } else { muted }).child(if p.enabled { "on" } else { "off" }))
+                            .child(div().text_xs().text_color(muted).child(if p.enabled { "on" } else { "off" }))
                     })),
             )
             .into_any_element()
@@ -437,7 +447,7 @@ impl PrimarySideBarPanel {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(div().flex_1().min_w(px(140.)).child(Input::new(&self.ext_search_input).with_size(ctrl_sz).focus_bordered(false)))
+                            .child(div().flex_1().min_w(px(140.)).px_1p5().rounded_sm().bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.ext_search_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
                             .child(
                                 Button::new("ext-refresh")
                                     .icon(LucideIcon::RefreshCw)
@@ -502,7 +512,7 @@ impl PrimarySideBarPanel {
         };
         let ctrl_sz = control_size(density);
         let row_h = px(row_height_px(density));
-        let border = cx.theme().border;
+        let _border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let fg = cx.theme().foreground;
         let hover_bg = cx.theme().list_hover;
@@ -619,7 +629,7 @@ impl PrimarySideBarPanel {
                     _ => {}
                 }
             }))
-            .child(div().p_2().child(Input::new(&self.db_filter_input).with_size(ctrl_sz).focus_bordered(false)))
+            .child(div().p_2().child(div().px_1p5().rounded_sm().bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.db_filter_input).appearance(false).focus_bordered(false).with_size(ctrl_sz))))
             .child(
                 v_flex()
                     .flex_1()
@@ -919,7 +929,7 @@ impl PrimarySideBarPanel {
                     })),
             )
             .child(
-                div().h(px(1.)).bg(border),
+                div().h(px(4.)),
             )
             .into_any_element()
     }
@@ -962,7 +972,7 @@ impl PrimarySideBarPanel {
 
         let ctrl_sz = control_size(self.store.read(cx).prefs.density);
         let action_bar = h_flex()
-            .px_2().py_1p5().gap_1p5().flex_wrap()
+            .px_2().py_1().gap_1().items_center().justify_between()
             .children(view.actions.into_iter().map(|act| {
                 let cmd_id = act.command_id.clone();
                 let (handler, target) = self
@@ -975,15 +985,18 @@ impl PrimarySideBarPanel {
                     .map(|c| (c.command.handler, c.command.target))
                     .unwrap_or_else(|| ("open-details".to_string(), owner_id.clone()));
                 let own = owner_id.clone();
-                Button::new(SharedString::from(format!("sb-act-{}", act.id)))
+                let icon_only = handler == "refresh-schemas" || act.label.eq_ignore_ascii_case("refresh");
+                let mut b = Button::new(SharedString::from(format!("sb-act-{}", act.id)))
                     .icon(resolve_icon(&act.icon))
-                    .label(act.label)
-                    .tooltip(act.tooltip)
+                    .tooltip(if act.tooltip.is_empty() { act.label.clone() } else { act.tooltip })
                     .ghost()
-                    .with_size(ctrl_sz)
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        cx.emit(WorkbenchActionEvent::RunCommand { handler: handler.clone(), target: target.clone(), owner_id: own.clone() });
-                    }))
+                    .with_size(ctrl_sz);
+                if !icon_only {
+                    b = b.label(act.label);
+                }
+                b.on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(WorkbenchActionEvent::RunCommand { handler: handler.clone(), target: target.clone(), owner_id: own.clone() });
+                }))
             }));
 
         let body: AnyElement = match view.kind.as_str() {
@@ -1050,7 +1063,7 @@ impl PrimarySideBarPanel {
                     .when(drv_open && attached_drivers.is_empty(), |el| el.child(div().text_xs().text_color(muted).child("None attached yet.")))
                     .when(drv_open, |el| {
                         el.child(
-                            v_flex().id("sb-drv-scroll").max_h(px(210.)).overflow_y_scroll().gap_0p5().children(attached_drivers.into_iter().map(|dm| {
+                            v_flex().id("sb-drv-scroll").max_h(px(148.)).pb_2().overflow_y_scroll().gap_0p5().children(attached_drivers.into_iter().map(|dm| {
                                 let dm_id = dm.id.clone();
                                 let dm_icon = resolve_icon(dm.display_icon());
                                 let dm_name = dm.name.clone();
@@ -1124,7 +1137,7 @@ impl Panel for PrimarySideBarPanel {
 
 impl Render for PrimarySideBarPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (hdr_icon, hdr_label) = self.header_title(cx);
+        let (_hdr_icon, hdr_label) = self.header_title(cx);
         let content = match self.active_container.as_str() {
             "explorer" => self.render_explorer(cx),
             "search" => self.render_search(cx),
@@ -1139,13 +1152,12 @@ impl Render for PrimarySideBarPanel {
             .overflow_hidden()
             .child(
                 h_flex()
-                    .h(px(38.))
+                    .h(px(34.))
                     .px_3()
                     .gap_2()
                     .items_center()
                     .bg(cx.theme().tab_bar)
-                    .child(Icon::new(hdr_icon).small().text_color(cx.theme().muted_foreground))
-                    .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().foreground).child(hdr_label)),
+                    .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(cx.theme().foreground).child(hdr_label)),
             )
             .child(content)
     }

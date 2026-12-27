@@ -199,14 +199,13 @@ impl Render for TerminalPanel {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(Icon::new(LucideIcon::SquareTerminal).small().text_color(Hsla::from(rgba(0xfbbf24ff))))
-                            .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().foreground).child(format!("{cwd_str} — host shell")))
+                            .child(Icon::new(LucideIcon::SquareTerminal).xsmall().text_color(cx.theme().muted_foreground))
+                            .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().muted_foreground).child(format!("{cwd_str} — host shell")))
                             .when_some(self.last_exit, |el, code| {
                                 el.child(
                                     div()
-                                        .px_1p5().py_0p5().rounded_sm()
-                                        .bg(exit_color.opacity(0.18))
-                                        .text_xs().text_color(exit_color)
+                                        .text_xs()
+                                        .text_color(if code == 0 { cx.theme().muted_foreground } else { exit_color })
                                         .child(match self.last_ms {
                                             Some(ms) => format!("exit {code} · {ms}ms"),
                                             None => format!("exit {code}"),
@@ -239,13 +238,12 @@ impl Render for TerminalPanel {
                     .gap_2()
                     .bg(cx.theme().tab_bar)
                     .items_center()
-                    .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(Hsla::from(rgba(0x4ade80ff))).child("$"))
-                    .child(div().flex_1().min_w(px(180.)).child(Input::new(&self.cmd_input).with_size(ctrl_sz).focus_bordered(false)))
+                    .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().muted_foreground).child("$"))
+                    .child(div().flex_1().min_w(px(180.)).px_1p5().rounded_md().bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.cmd_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
                     .child(
                         Button::new("trm-run")
-                            .icon(LucideIcon::Play)
                             .label("Run")
-                            .primary()
+                            .outline()
                             .with_size(ctrl_sz)
                             .on_click(cx.listener(|this, _, window, cx| this.run_current_command(window, cx))),
                     ),

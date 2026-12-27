@@ -742,7 +742,7 @@ impl WorkbenchShell {
     }
 
     fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let (dynamic_items, prefs, focused_left) = {
+        let (dynamic_items, prefs, _focused_left) = {
             let st = self.store.read(cx);
             (
                 st.registry.contributed_activities(ActivityLocation::Primary),
@@ -754,62 +754,49 @@ impl WorkbenchShell {
         let gapped = prefs.gapped_mode;
         let gap_half = if gapped { prefs.dock_gap_px * 0.5 } else { 0.0 };
         let radius = prefs.radius_px;
-        let ring_px = prefs.focus_ring_px;
-        let border_w = px(if focused_left && ring_px > 0.0 { ring_px } else { 1.0 });
-        let border_col = if focused_left && ring_px > 0.0 { cx.theme().ring } else { cx.theme().border };
+        let _ring_px = prefs.focus_ring_px;
+        let border_col = cx.theme().border;
         let bg = cx.theme().sidebar;
-        let active_box_col = if prefs.high_contrast && prefs.dark_mode {
-            Hsla::from(rgba(0xf59e0bff)) // crisp amber active icon frame
-        } else {
-            cx.theme().ring
-        };
+        let active_box_col = cx.theme().ring;
 
-        let mut rail_entries: Vec<(String, LucideIcon, String, Hsla)> = vec![
-            ("explorer".into(), LucideIcon::FolderTree, "Explorer — Workspace & Active Packages".into(), Hsla::from(rgba(0x60a5faff))),
-            ("search".into(), LucideIcon::Search, "Search — Objects, Commands & Marketplace".into(), Hsla::from(rgba(0xc084fcff))),
-            ("extensions".into(), LucideIcon::Blocks, "Extensions — Install Extensions, Drivers & Themes".into(), Hsla::from(rgba(0x34d399ff))),
+        let mut rail_entries: Vec<(String, LucideIcon, String)> = vec![
+            ("explorer".into(), LucideIcon::FolderTree, "Explorer — Workspace & Active Packages".into()),
+            ("search".into(), LucideIcon::Search, "Search — Objects, Commands & Marketplace".into()),
+            ("extensions".into(), LucideIcon::Blocks, "Extensions — Install Extensions, Drivers & Themes".into()),
         ];
         for entry in dynamic_items {
-            let color = match entry.item.id.as_str() {
-                "dbclient-explorer" => Hsla::from(rgba(0x60a5faff)),
-                "mcp-explorer" => Hsla::from(rgba(0xc084fcff)),
-                "api-client-explorer" => Hsla::from(rgba(0x34d399ff)),
-                "terminal-explorer" => Hsla::from(rgba(0xfbbf24ff)),
-                "proxy-explorer" => Hsla::from(rgba(0xf472b6ff)),
-                _ => Hsla::from(rgba(0x96a9e7ff)),
-            };
-            rail_entries.push((entry.item.id, resolve_icon(&entry.item.icon), if entry.item.tooltip.is_empty() { entry.item.label } else { entry.item.tooltip }, color));
+            rail_entries.push((entry.item.id, resolve_icon(&entry.item.icon), if entry.item.tooltip.is_empty() { entry.item.label } else { entry.item.tooltip }));
         }
 
-        // Attached to Primary Side Bar as ONE unified left rounded panel when open;
-        // standalone fully-rounded panel when the side bar is closed.
+        // Attached flush to Primary Side Bar as ONE unified rounded panel when open;
+        // standalone rounded rail when the side bar is closed.
         div()
             .h_full()
             .when(gapped, |el| el.py(px(gap_half)).pl(px(gap_half)).when(!left_open, |e| e.pr(px(gap_half))))
             .bg(cx.theme().background)
             .child(
                 v_flex()
-                    .w(px(50.))
+                    .w(px(48.))
                     .h_full()
                     .bg(bg)
                     .when(left_open, |el| {
-                        el.when(gapped, |e| e.rounded_l(px(radius)))
-                            .border_t(border_w)
-                            .border_l(border_w)
-                            .border_b(border_w)
+                        el.when(gapped, |e| e.rounded_l(px(radius.clamp(0.0, 12.0))))
+                            .border_t_1()
+                            .border_l_1()
+                            .border_b_1()
                             .border_color(border_col)
                     })
                     .when(!left_open, |el| {
-                        el.when(gapped, |e| e.rounded(px(radius)))
-                            .border(border_w)
+                        el.when(gapped, |e| e.rounded(px(radius.clamp(0.0, 12.0))))
+                            .border_1()
                             .border_color(border_col)
                     })
                     .overflow_hidden()
-                    .py_2p5()
+                    .py_2()
                     .items_center()
                     .justify_between()
                     .child(
-                        v_flex().gap_2().items_center().children(rail_entries.into_iter().map(|(id, icon, tip, tint)| {
+                        v_flex().gap_2().items_center().children(rail_entries.into_iter().map(|(id, icon, tip)| {
                             let active = left_open && self.active_rail == id;
                             let key = id.clone();
                             div()
@@ -818,17 +805,14 @@ impl WorkbenchShell {
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .when(active, |el| {
-                                    el.bg(active_box_col.opacity(0.14))
-                                        .border_1()
-                                        .border_color(active_box_col)
-                                })
+                                .border_1()
+                                .border_color(if active { active_box_col } else { Hsla::from(rgba(0x00000000)) })
                                 .when(!active, |el| {
-                                    el.hover(|s| s.bg(cx.theme().border.opacity(0.28)))
+                                    el.hover(|s| s.bg(cx.theme().muted.opacity(0.45)))
                                 })
                                 .child(
                                     Button::new(SharedString::from(format!("rail-{key}")))
-                                        .icon(Icon::new(icon).text_color(if active { if prefs.high_contrast && prefs.dark_mode { Hsla::from(rgba(0xffffffff)) } else { tint } } else { cx.theme().muted_foreground }))
+                                        .icon(Icon::new(icon).text_color(if active { cx.theme().foreground } else { cx.theme().muted_foreground }))
                                         .tooltip(tip)
                                         .ghost()
                                         .small()
@@ -838,9 +822,9 @@ impl WorkbenchShell {
                     )
                     .child(
                         v_flex().gap_1p5().items_center()
-                            .child(Button::new("rail-term").icon(Icon::new(LucideIcon::SquareTerminal).text_color(Hsla::from(rgba(0xfbbf24ff)))).tooltip("New Terminal (⌃`)").ghost().small().on_click(cx.listener(|this, _, window, cx| this.open_terminal_tab(window, cx))))
-                            .child(Button::new("rail-theme").icon(if prefs.dark_mode { if prefs.high_contrast { LucideIcon::Sparkles } else { LucideIcon::Sun } } else { LucideIcon::Moon }).tooltip("Cycle Theme: Dark / High Contrast / Light (⌘⇧L)").ghost().small().on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))))
-                            .child(Button::new("rail-gear").icon(LucideIcon::Settings).tooltip("Manage — Settings, Themes, Layout").ghost().small().on_click(cx.listener(|this, _, _, cx| {
+                            .child(Button::new("rail-term").icon(Icon::new(LucideIcon::SquareTerminal).text_color(cx.theme().muted_foreground)).tooltip("New Terminal (⌃`)").ghost().small().on_click(cx.listener(|this, _, window, cx| this.open_terminal_tab(window, cx))))
+                            .child(Button::new("rail-theme").icon(Icon::new(if prefs.dark_mode { if prefs.high_contrast { LucideIcon::Sparkles } else { LucideIcon::Sun } } else { LucideIcon::Moon }).text_color(cx.theme().muted_foreground)).tooltip("Cycle Theme (⌘⇧L)").ghost().small().on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))))
+                            .child(Button::new("rail-gear").icon(Icon::new(LucideIcon::Settings).text_color(cx.theme().muted_foreground)).tooltip("Manage — Settings, Themes, Layout").ghost().small().on_click(cx.listener(|this, _, _, cx| {
                                 this.menu_open = false;
                                 this.customize_open = false;
                                 this.gear_open = !this.gear_open;
@@ -1093,11 +1077,11 @@ impl WorkbenchShell {
                         ),
                     )
                     .child(
-                        v_flex().id("pal-scroll").overflow_y_scroll().max_h(px(410.)).p_1p5().gap_0p5().children(hits.into_iter().enumerate().map(|(ix, (id, label, sc, icon, handler, target, owner))| {
+                        v_flex().id("pal-scroll").overflow_y_scroll().max_h(px(360.)).px_1p5().pb_2().gap_0p5().children(hits.into_iter().enumerate().map(|(ix, (id, label, sc, icon, handler, target, owner))| {
                             let is_sel = ix == sel_ix;
                             h_flex()
                                 .id(SharedString::from(format!("pal-{id}")))
-                                .px_3().py_2().gap_2().rounded_md().items_center().justify_between().cursor_pointer()
+                                .px_3().py_1p5().gap_2().rounded_md().items_center().justify_between().cursor_pointer()
                                 .when(is_sel, |el| el.bg(cx.theme().list_active))
                                 .hover(|s| s.bg(cx.theme().list_active))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1256,7 +1240,7 @@ impl Render for WorkbenchShell {
                 self.store.update(cx, |st, _| st.left_panel_width = w);
             }
         }
-        let (active_label, active_conn_sess, engine_tag, eng_fg, eng_bg, active_sess, keymap_label, counts, left_status, right_status, rss_mb, prefs) = {
+        let (active_label, active_conn_sess, engine_tag, _eng_fg, _eng_bg, active_sess, keymap_label, counts, left_status, right_status, rss_mb, prefs) = {
             let st = self.store.read(cx);
             let conn = st.active_connection();
             let conn_sess = conn.map(|c| st.active_session_count(&c.id)).unwrap_or(0);
@@ -1280,8 +1264,8 @@ impl Render for WorkbenchShell {
         let muted = cx.theme().muted_foreground;
         let ok_col = cx.theme().success;
         let danger_col = cx.theme().danger;
-        let rss_col = if rss_mb <= 200.0 { ok_col } else { danger_col };
-        let ctrl_sz = control_size(prefs.density);
+        let _rss_col = if rss_mb <= 200.0 { ok_col } else { danger_col };
+        let _ctrl_sz = control_size(prefs.density);
 
         v_flex()
             .size_full()
@@ -1313,67 +1297,37 @@ impl Render for WorkbenchShell {
             .on_action(cx.listener(|this, _: &ToggleRightDock, window, cx| this.toggle_dock(DockPlacement::Right, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleThemeMode, window, cx| this.toggle_theme(window, cx)))
             .child(
-                TitleBar::new().child(
+                TitleBar::new().h(px(34.)).child(
                     h_flex()
                         .flex_1().items_center().justify_between().pr_3().gap_3()
                         .child(
-                            h_flex().gap_2().items_center()
-                                .child(
-                                    div().size(px(24.)).rounded_md().bg(Hsla::from(rgba(0x2563ebff))).flex().items_center().justify_center()
-                                        .child(Icon::new(LucideIcon::Layers).small().text_color(Hsla::from(rgba(0xffffffff)))),
-                                )
-                                .child(div().text_sm().font_weight(FontWeight::BOLD).child("andclient"))
-                                .child(Button::new("tb-menu").icon(LucideIcon::Menu).tooltip("Application Menu").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
+                            h_flex().gap_1p5().items_center()
+                                .child(Button::new("tb-menu").icon(LucideIcon::Menu).tooltip("Application Menu").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| {
                                     this.customize_open = false; this.gear_open = false; this.menu_open = !this.menu_open; cx.notify();
                                 })))
-                                // Mode switcher pills: DB | IDE | API | Term
-                                .child(
-                                    h_flex().p_0p5().gap_1().rounded_md().bg(cx.theme().background).border_1().border_color(border)
-                                        .children([("db", "DB"), ("ide", "IDE"), ("api", "API"), ("term", "Term")].into_iter().map(|(k, lbl)| {
-                                            let active = prefs.workspace_mode == k;
-                                            Button::new(SharedString::from(format!("mode-{k}"))).label(lbl).with_size(ctrl_sz)
-                                                .when(active, |b| b.primary())
-                                                .when(!active, |b| b.ghost())
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.store.update(cx, |st, _| { st.prefs.workspace_mode = k.into(); st.save_prefs(); });
-                                                    match k {
-                                                        "db" => this.open_sidebar_container("dbclient-explorer".into(), window, cx),
-                                                        "ide" => this.open_sidebar_container("explorer".into(), window, cx),
-                                                        "api" => { this.open_api_tab(window, cx); }
-                                                        "term" => { this.open_terminal_tab(window, cx); }
-                                                        _ => {}
-                                                    }
-                                                }))
-                                        })),
-                                ),
+                                .child(Icon::new(LucideIcon::Layers).xsmall().text_color(muted))
+                                .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(cx.theme().foreground).child("andclient")),
                         )
-                        // Spacious Command Center Search Pill
+                        // Clean centered command palette bar matching reference chrome
                         .child(
                             h_flex()
                                 .id("tb-cmd-center")
-                                .h(px(30.)).px_3().gap_2().rounded_md().bg(cx.theme().background).border_1().border_color(border)
-                                .min_w(px(320.)).cursor_pointer().items_center().justify_between()
+                                .h(px(24.)).px_3().gap_2().rounded_md().bg(cx.theme().background).border_1().border_color(border)
+                                .min_w(px(340.)).max_w(px(520.)).flex_1().cursor_pointer().items_center().justify_center()
                                 .hover(|s| s.border_color(cx.theme().ring))
                                 .on_click(cx.listener(|this, _, _, cx| { this.close_popovers(); this.palette_selected_ix = 0; this.palette_open = true; cx.notify(); }))
-                                .child(h_flex().gap_1p5().items_center()
-                                    .child(Icon::new(LucideIcon::Search).small().text_color(muted))
-                                    .child(div().text_xs().text_color(muted).child("Search commands, tables, or extensions...")))
-                                .child(div().px_1p5().py_0p5().rounded_sm().bg(cx.theme().secondary).border_1().border_color(border).text_xs().text_color(muted).child("⌘P")),
+                                .child(Icon::new(LucideIcon::Search).xsmall().text_color(muted))
+                                .child(div().text_xs().text_color(muted).child("Search commands, tables, or extensions..."))
+                                .child(div().text_xs().text_color(muted).child("⌘P")),
                         )
                         .child(
-                            h_flex().gap_1p5().items_center()
-                                .child(Button::new("tb-cust").icon(LucideIcon::SlidersHorizontal).tooltip("Customize Layout, Gaps, Rounding & Volcano Tabs").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
+                            h_flex().gap_1().items_center()
+                                .child(Button::new("tb-cust").icon(LucideIcon::SlidersHorizontal).tooltip("Customize Layout, Gaps, Rounding & Tabs").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| {
                                     this.menu_open = false; this.gear_open = false; this.customize_open = !this.customize_open; cx.notify();
                                 })))
-                                .child(Button::new("tb-left").icon(LucideIcon::PanelLeft).tooltip("Toggle Primary Side Bar (⌘B)").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Left, window, cx))))
-                                .child(Button::new("tb-bottom").icon(LucideIcon::PanelBottom).tooltip("Toggle Bottom Panel / Terminal (⌘J)").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Bottom, window, cx))))
-                                .child(Button::new("tb-right").icon(LucideIcon::PanelRight).tooltip("Toggle Secondary Inspector (⌘⇧B)").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Right, window, cx))))
-                                .child(Button::new("tb-run").icon(LucideIcon::Play).label("SQL").tooltip("Open SQL Console").primary().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| this.open_sql_tab(window, cx))))
-                                .child(
-                                    div().px_2().py_1().rounded_md().bg(rss_col.opacity(0.14)).border_1().border_color(rss_col.opacity(0.4))
-                                        .text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(rss_col)
-                                        .child(format!("{rss_mb:.1} MB")),
-                                ),
+                                .child(Button::new("tb-left").icon(LucideIcon::PanelLeft).tooltip("Toggle Primary Side Bar (⌘B)").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Left, window, cx))))
+                                .child(Button::new("tb-bottom").icon(LucideIcon::PanelBottom).tooltip("Toggle Bottom Panel (⌘J)").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Bottom, window, cx))))
+                                .child(Button::new("tb-right").icon(LucideIcon::PanelRight).tooltip("Toggle Secondary Panel (⌘⇧B)").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Right, window, cx)))),
                         ),
                 ),
             )
@@ -1386,14 +1340,13 @@ impl Render for WorkbenchShell {
                 el.child(
                     StatusBar::new()
                         .flex_none()
-                        .h(px(28.))
+                        .h(px(24.))
                         .left(
-                            h_flex().gap_2p5().items_center()
+                            h_flex().gap_3().items_center()
                                 .child(h_flex().gap_1p5().items_center()
-                                    .child(div().size(px(7.)).rounded_full().bg(if active_conn_sess > 0 { ok_col } else { muted }))
-                                    .child(div().px_1().rounded_sm().bg(eng_bg).text_xs().font_weight(FontWeight::BOLD).text_color(eng_fg).child(engine_tag))
-                                    .child(div().text_xs().child(active_label)))
-                                .child(div().px_1p5().py_0p5().rounded_sm().bg(Hsla::from(rgba(0x4ade801e))).text_xs().text_color(ok_col).child(format!("Sessions: {active_sess}")))
+                                    .child(div().size(px(6.)).rounded_full().bg(if active_conn_sess > 0 { cx.theme().foreground } else { muted }))
+                                    .child(div().text_xs().text_color(cx.theme().foreground).child(format!("{engine_tag} · {active_label}"))))
+                                .child(div().text_xs().text_color(muted).child(format!("Sessions: {active_sess}")))
                                 .children(left_status.into_iter().map(|s| div().text_xs().text_color(muted).child(s.item.text)))
                                 .child(div().text_xs().text_color(muted).child(self.toast_msg.clone())),
                         )
@@ -1402,7 +1355,7 @@ impl Render for WorkbenchShell {
                                 .children(right_status.into_iter().map(|s| div().text_xs().text_color(muted).child(s.item.text)))
                                 .child(div().text_xs().text_color(muted).child(format!("{} ext · {} drv · {} thm", counts.0, counts.1, counts.2)))
                                 .child(div().text_xs().text_color(muted).child(format!("Keymap: {keymap_label}")))
-                                .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(rss_col).child(format!("RSS {rss_mb:.1}/200 MB")))
+                                .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(if rss_mb <= 200.0 { muted } else { danger_col }).child(format!("RSS {rss_mb:.1}/200 MB")))
                                 .child(div().text_xs().text_color(muted).child(format!("v{}", env!("CARGO_PKG_VERSION")))),
                         ),
                 )

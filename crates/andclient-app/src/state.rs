@@ -169,10 +169,10 @@ pub fn builtin_themes() -> &'static [BuiltinThemeSpec] {
         BuiltinThemeSpec {
             name: "High Contrast",
             dark: true, high_contrast: true,
-            background: 0x000000ff, surface: 0x060a10ff, elevated: 0x0f1622ff, tab_bar: 0x000000ff,
-            border: 0x6fc3dfff, input_border: 0x6fc3dfff, foreground: 0xffffffff, muted_fg: 0xd1d5dbff,
-            primary: 0x2563ebff, primary_hover: 0x3b82f6ff, primary_active: 0x1d4ed8ff,
-            ring: 0xf59e0bff, selection: 0x04395eff, button_bg: 0x0c1118ff,
+            background: 0x000000ff, surface: 0x000000ff, elevated: 0x0d1117ff, tab_bar: 0x000000ff,
+            border: 0x6fc3dfff, input_border: 0x6fc3dfff, foreground: 0xffffffff, muted_fg: 0xccccccff,
+            primary: 0x04395eff, primary_hover: 0x094771ff, primary_active: 0x062f4aff,
+            ring: 0xf38518ff, selection: 0x04395eff, button_bg: 0x000000ff,
         },
         BuiltinThemeSpec {
             name: "High Contrast Light",
@@ -321,13 +321,13 @@ pub fn apply_named_theme(name: &str, radius_px: f32, cx: &mut App) {
         c.tab_active = surf;
         c.tab_active_foreground = fg;
         c.table = surf;
-        c.table_even = elev.opacity(0.45);
+        c.table_even = elev.opacity(0.25);
         c.table_head = tbar;
         c.table_head_foreground = fg;
         c.table_hover = elev;
         c.table_active = sel;
         c.table_active_border = ring;
-        c.table_row_border = brd.opacity(0.5);
+        c.table_row_border = brd.opacity(0.22);
         if spec.dark {
             c.success = rgba(0x4ade80ff).into();
             c.warning = rgba(0xfbbf24ff).into();
