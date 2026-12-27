@@ -17,7 +17,7 @@ jobs:
           - os: macos-latest
             target: aarch64-apple-darwin
             ext: ""
-          - os: macos-13
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             ext: ""
           - os: windows-latest
@@ -26,8 +26,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: "1.101.0"
           targets: ${{ matrix.target }}
       - name: Install Linux graphics deps
         if: runner.os == 'Linux'
@@ -39,7 +40,23 @@ jobs:
           mkdir -p dist
           OUT="andclient-${{ github.ref_name }}-${{ matrix.target }}${{ matrix.ext }}"
           cp "target/${{ matrix.target }}/release/andclient${{ matrix.ext }}" "dist/${OUT}"
-          (cd dist && sha256sum "${OUT}" > "${OUT}.sha256")
-      - uses: softprops/action-gh-release@v2
+          python3 -c "import hashlib, pathlib; p=pathlib.Path('dist/${OUT}'); pathlib.Path('dist/${OUT}.sha256').write_text(hashlib.sha256(p.read_bytes()).hexdigest() + '  ${OUT}\n')"
+      - name: Upload to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
         with:
           files: dist/*
+  sync-website:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger live release sync on aaclient.cc.cd
+        env:
+          TOKEN: ${{ secrets.MARKETPLACE_PUBLISH_TOKEN }}
+        run: |
+          if [ -n "$TOKEN" ]; then
+            curl -sfS -X POST -A "andclient-ci/0.2.0" -H "Authorization: Bearer $TOKEN" https://aaclient.cc.cd/api/v1/admin/sync-github
+          else
+            echo "MARKETPLACE_PUBLISH_TOKEN not set; scheduled Cloudflare sync will pick up the release automatically."
+          fi

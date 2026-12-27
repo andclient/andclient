@@ -1,18 +1,18 @@
-//! All original dockable workbench panels built on published GPUI Kit components and Lucide icons.
+//! Core editor, data grid, API client, welcome, inspector, output, problems, and MCP panels.
 
+use crate::icons::resolve_icon;
 use crate::state::{InspectorPayload, WorkbenchStore};
 use crate::table_view::ResultTableDelegate;
 use andclient_core::{
-    DensityPreset, EngineKind, KeymapPreset, QueryResult, build_table_query,
+    EngineKind, KeymapPreset, PackageManifest, QueryResult, ThemePalette, build_table_query,
 };
-use andclient_drivers::{fetch_marketplace, fetch_release_manifest, http_request};
+use andclient_drivers::http_request;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::dock::{Panel as BasePanel, PanelEvent};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{Panel, PanelControl};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
-use gpui_kit::component::switch::Switch;
 use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -23,18 +23,27 @@ use std::collections::BTreeMap;
 pub enum WorkbenchActionEvent {
     OpenTable { conn_id: String, schema: String, table: String },
     OpenSqlConsole,
-    OpenNewConnection,
+    OpenNewConnection { initial_driver_id: Option<String> },
     OpenApiClient,
-    OpenMarketplace,
-    OpenSettings,
+    OpenMcpTab,
+    OpenPackageDetail(PackageManifest),
+    OpenExtensionWorkbench(PackageManifest),
+    OpenSettings { section: Option<String> },
+    OpenSidebar(String),
+    InstallPackage(PackageManifest),
+    UninstallPackage { id: String, cascade: bool },
+    TogglePackageEnabled { id: String, enabled: bool },
+    ApplyTheme(ThemePalette),
+    RunCommand { handler: String, target: String, owner_id: String },
     CreateSampleSqlite,
+    RefreshMarketplace,
     InspectUpdated,
     LogsUpdated,
     PreferencesChanged,
     StatusMessage(String),
 }
 
-fn tab_title_with_icon(icon: LucideIcon, text: impl Into<SharedString>) -> impl IntoElement {
+pub fn tab_title_with_icon(icon: LucideIcon, text: impl Into<SharedString>) -> impl IntoElement {
     h_flex()
         .gap_1p5()
         .items_center()
@@ -43,242 +52,7 @@ fn tab_title_with_icon(icon: LucideIcon, text: impl Into<SharedString>) -> impl 
 }
 
 // ============================================================================
-// 1. Explorer Panel (Left Dock)
-// ============================================================================
-
-pub struct ExplorerPanel {
-    focus_handle: FocusHandle,
-    store: Entity<WorkbenchStore>,
-    search_input: Entity<InputState>,
-    filter: String,
-    _subs: Vec<Subscription>,
-}
-
-impl ExplorerPanel {
-    pub fn new(store: Entity<WorkbenchStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter connections & tables..."));
-        let _subs = vec![cx.subscribe_in(&search_input, window, |this, state, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.filter = state.read(cx).value().to_string();
-                cx.notify();
-            }
-        })];
-        Self {
-            focus_handle: cx.focus_handle(),
-            store,
-            search_input,
-            filter: String::new(),
-            _subs,
-        }
-    }
-}
-
-impl EventEmitter<PanelEvent> for ExplorerPanel {}
-impl EventEmitter<WorkbenchActionEvent> for ExplorerPanel {}
-impl Focusable for ExplorerPanel {
-    fn focus_handle(&self, _: &App) -> FocusHandle {
-        self.focus_handle.clone()
-    }
-}
-
-impl BasePanel for ExplorerPanel {
-    fn panel_name(&self) -> &'static str { "explorer" }
-    fn closable(&self, _: &App) -> bool { false }
-    fn dump(&self, _: &App) -> gpui_kit::base::dock::PanelState { gpui_kit::base::dock::PanelState::new(self.panel_name()) }
-}
-
-impl Panel for ExplorerPanel {
-    fn tab_name(&self, _: &App) -> Option<SharedString> { Some("Explorer".into()) }
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        tab_title_with_icon(LucideIcon::Database, "Explorer")
-    }
-    fn zoom_control(&self, _: &App) -> Option<PanelControl> { Some(PanelControl::Toolbar) }
-}
-
-impl Render for ExplorerPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let q = self.filter.trim().to_ascii_lowercase();
-        let (connections, active_id, tables_cache) = {
-            let st = self.store.read(cx);
-            (st.connections.clone(), st.active_connection_id.clone(), st.tables_cache.clone())
-        };
-        let border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-        let fg = cx.theme().foreground;
-        let active_bg = cx.theme().list_active;
-        let accent = cx.theme().primary;
-
-        v_flex()
-            .size_full()
-            .bg(cx.theme().sidebar)
-            .child(
-                h_flex()
-                    .p_2()
-                    .gap_1()
-                    .border_b_1()
-                    .border_color(border)
-                    .child(
-                        Button::new("exp-new-conn")
-                            .icon(LucideIcon::Plus)
-                            .label("Connect")
-                            .primary()
-                            .xsmall()
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(WorkbenchActionEvent::OpenNewConnection);
-                            })),
-                    )
-                    .child(
-                        Button::new("exp-sample")
-                            .icon(LucideIcon::FilePlus)
-                            .tooltip("Create local SQLite sample DB")
-                            .ghost()
-                            .xsmall()
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(WorkbenchActionEvent::CreateSampleSqlite);
-                            })),
-                    )
-                    .child(
-                        Button::new("exp-refresh")
-                            .icon(LucideIcon::RefreshCw)
-                            .tooltip("Refresh schema")
-                            .ghost()
-                            .xsmall()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let cid = this.store.read(cx).active_connection_id.clone();
-                                if let Some(id) = cid {
-                                    let _ = this.store.update(cx, |st, cx| {
-                                        if let Err(e) = st.refresh_tables(&id) {
-                                            st.push_log(format!("Refresh failed: {e}"));
-                                        }
-                                        cx.notify();
-                                    });
-                                    cx.emit(WorkbenchActionEvent::LogsUpdated);
-                                }
-                            })),
-                    ),
-            )
-            .child(div().p_2().child(Input::new(&self.search_input).xsmall()))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .id("explorer-scroll")
-                    .overflow_y_scroll()
-                    .px_1p5()
-                    .pb_3()
-                    .gap_1()
-                    .children(connections.into_iter().map(|conn| {
-                        let is_active = active_id.as_deref() == Some(conn.id.as_str());
-                        let tables = tables_cache.get(&conn.id).cloned().unwrap_or_default();
-                        let cid = conn.id.clone();
-                        let cid_refresh = conn.id.clone();
-                        let engine_label = conn.engine.label();
-                        let engine_icon = match conn.engine {
-                            EngineKind::Sqlite => LucideIcon::FileCode,
-                            EngineKind::Redis | EngineKind::Valkey => LucideIcon::Zap,
-                            EngineKind::HttpApi => LucideIcon::Globe,
-                            _ => LucideIcon::Server,
-                        };
-                        let filtered_tables: Vec<_> = tables
-                            .into_iter()
-                            .filter(|t| {
-                                q.is_empty()
-                                    || t.name.to_ascii_lowercase().contains(&q)
-                                    || t.schema.to_ascii_lowercase().contains(&q)
-                                    || conn.name.to_ascii_lowercase().contains(&q)
-                            })
-                            .collect();
-
-                        v_flex()
-                            .gap_0p5()
-                            .child(
-                                h_flex()
-                                    .id(SharedString::from(format!("conn-{}", conn.id)))
-                                    .px_2()
-                                    .py_1p5()
-                                    .gap_2()
-                                    .rounded_md()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .when(is_active, |el| el.bg(active_bg))
-                                    .hover(|s| s.bg(active_bg))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let id = cid_refresh.clone();
-                                        this.store.update(cx, |st, cx| {
-                                            st.active_connection_id = Some(id.clone());
-                                            if !st.tables_cache.contains_key(&id) {
-                                                let _ = st.refresh_tables(&id);
-                                            }
-                                            cx.notify();
-                                        });
-                                        cx.emit(WorkbenchActionEvent::LogsUpdated);
-                                    }))
-                                    .child(Icon::new(engine_icon).small().text_color(accent))
-                                    .child(
-                                        v_flex()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(fg).truncate().child(conn.name.clone()))
-                                            .child(div().text_xs().text_color(muted).truncate().child(engine_label)),
-                                    ),
-                            )
-                            .children(filtered_tables.into_iter().map(|tbl| {
-                                let icon = match tbl.kind.as_str() {
-                                    "view" => LucideIcon::Eye,
-                                    "key" => LucideIcon::KeyRound,
-                                    _ => LucideIcon::Table2,
-                                };
-                                let cid2 = cid.clone();
-                                let schema = tbl.schema.clone();
-                                let tname = tbl.name.clone();
-                                let label = if tbl.schema == "main" || tbl.schema.is_empty() {
-                                    tbl.name.clone()
-                                } else {
-                                    format!("{}.{}", tbl.schema, tbl.name)
-                                };
-                                let count_label = tbl.row_estimate.map(|n| n.to_string()).unwrap_or_default();
-                                h_flex()
-                                    .id(SharedString::from(format!("tbl-{}-{}-{}", cid2, schema, tname)))
-                                    .pl_6()
-                                    .pr_2()
-                                    .py_1()
-                                    .gap_2()
-                                    .rounded_sm()
-                                    .items_center()
-                                    .justify_between()
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(active_bg))
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(WorkbenchActionEvent::OpenTable {
-                                            conn_id: cid2.clone(),
-                                            schema: schema.clone(),
-                                            table: tname.clone(),
-                                        });
-                                    }))
-                                    .child(
-                                        h_flex()
-                                            .gap_1p5()
-                                            .min_w_0()
-                                            .items_center()
-                                            .child(Icon::new(icon).xsmall().text_color(muted))
-                                            .child(div().text_xs().text_color(fg).truncate().child(label)),
-                                    )
-                                    .when(!count_label.is_empty(), |el| {
-                                        el.child(
-                                            div()
-                                                .text_xs()
-                                                .font_family(cx.theme().mono_font_family.clone())
-                                                .text_color(muted)
-                                                .child(count_label),
-                                        )
-                                    })
-                            }))
-                    })),
-            )
-    }
-}
-
-// ============================================================================
-// 2. Welcome Panel (Center Dock)
+// 1. Welcome Panel (Main Editor Area)
 // ============================================================================
 
 pub struct WelcomePanel {
@@ -310,7 +84,10 @@ impl Panel for WelcomePanel {
 
 impl Render for WelcomePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let prefs = self.store.read(cx).prefs.clone();
+        let (prefs, installed, counts) = {
+            let st = self.store.read(cx);
+            (st.prefs.clone(), st.registry.packages.clone(), st.registry.counts())
+        };
         let bg = cx.theme().background;
         let card = cx.theme().secondary;
         let border = cx.theme().border;
@@ -330,32 +107,32 @@ impl Render for WelcomePanel {
                     .gap_2()
                     .child(
                         h_flex()
-                            .gap_2()
+                            .gap_2p5()
                             .items_center()
-                            .child(Icon::new(LucideIcon::Database).large().text_color(accent))
+                            .child(Icon::new(LucideIcon::Layers).large().text_color(accent))
                             .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(fg).child("andclient")),
                     )
                     .child(
                         div()
                             .text_sm()
                             .text_color(muted)
-                            .child("Native cross-platform database, API, and infrastructure workbench built on Rust and GPUI Kit."),
+                            .child("Extensible native workbench shell. Install only the extensions, drivers, and themes you need — every icon, menu, setting, and panel adapts automatically."),
                     ),
             )
             .child(
                 v_flex()
                     .gap_2()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Quick Start"))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Start"))
                     .child(
                         h_flex()
-                            .gap_3()
+                            .gap_2p5()
                             .flex_wrap()
                             .child(
                                 Button::new("wl-new-conn")
                                     .icon(LucideIcon::Plus)
                                     .label("New Connection")
                                     .primary()
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenNewConnection))),
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenNewConnection { initial_driver_id: None }))),
                             )
                             .child(
                                 Button::new("wl-sample")
@@ -366,20 +143,21 @@ impl Render for WelcomePanel {
                             .child(
                                 Button::new("wl-sql")
                                     .icon(LucideIcon::CodeXml)
-                                    .label("Open SQL Console")
+                                    .label("SQL Console")
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSqlConsole))),
                             )
                             .child(
-                                Button::new("wl-api")
-                                    .icon(LucideIcon::Globe)
-                                    .label("API Client")
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenApiClient))),
+                                Button::new("wl-ext")
+                                    .icon(LucideIcon::Blocks)
+                                    .label("Browse Extensions & Drivers")
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".to_string())))),
                             )
                             .child(
-                                Button::new("wl-mkt")
-                                    .icon(LucideIcon::Store)
-                                    .label("Browse Marketplace")
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenMarketplace))),
+                                Button::new("wl-settings")
+                                    .icon(LucideIcon::Settings)
+                                    .label("Settings")
+                                    .ghost()
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSettings { section: None }))),
                             ),
                     ),
             )
@@ -391,17 +169,58 @@ impl Render for WelcomePanel {
                     .border_1()
                     .border_color(border)
                     .bg(card)
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Choose Keyboard Layout"))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .items_center()
+                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(format!("Installed by Default / Active ({} ext · {} drv · {} themes)", counts.0, counts.1, counts.2)))
+                            .child(
+                                Button::new("wl-mkt-more")
+                                    .icon(LucideIcon::Download)
+                                    .label("Get More")
+                                    .xsmall()
+                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".to_string())))),
+                            ),
+                    )
+                    .child(div().text_xs().text_color(muted).child("Click any package below to view its details, welcome guide, contributed icons, and settings. Drivers attach to their parent extension slot."))
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .children(installed.into_iter().map(|pkg| {
+                                let m = pkg.manifest.clone();
+                                let icon = resolve_icon(m.display_icon());
+                                let label = format!("{} ({})", m.name, m.kind.label());
+                                Button::new(SharedString::from(format!("wl-pkg-{}", m.id)))
+                                    .icon(icon)
+                                    .label(label)
+                                    .small()
+                                    .ghost()
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(WorkbenchActionEvent::OpenPackageDetail(m.clone()));
+                                    }))
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p_4()
+                    .gap_3()
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(border)
+                    .bg(card)
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Keyboard Profile & Appearance"))
                     .child(
                         h_flex()
                             .gap_2()
                             .flex_wrap()
                             .children([
                                 KeymapPreset::Standard,
-                                KeymapPreset::VsCode,
-                                KeymapPreset::Zed,
-                                KeymapPreset::DataGrip,
-                                KeymapPreset::DBeaver,
+                                KeymapPreset::Classic,
+                                KeymapPreset::Compact,
+                                KeymapPreset::Grid,
+                                KeymapPreset::Chord,
                             ].into_iter().map(|kp| {
                                 let selected = prefs.keymap == kp;
                                 let btn = Button::new(SharedString::from(format!("wl-kp-{}", kp.label())))
@@ -417,22 +236,8 @@ impl Render for WelcomePanel {
                                     });
                                     cx.emit(WorkbenchActionEvent::PreferencesChanged);
                                 }))
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .bg(card)
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Appearance & Privacy"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
+                            }))
+                            .child(div().w(px(12.)))
                             .child(
                                 Button::new("wl-mode-dark")
                                     .icon(LucideIcon::Moon)
@@ -442,6 +247,7 @@ impl Render for WelcomePanel {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.store.update(cx, |st, cx| {
                                             st.prefs.dark_mode = true;
+                                            st.prefs.active_theme_id = None;
                                             st.save_prefs();
                                             cx.notify();
                                         });
@@ -457,18 +263,12 @@ impl Render for WelcomePanel {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.store.update(cx, |st, cx| {
                                             st.prefs.dark_mode = false;
+                                            st.prefs.active_theme_id = None;
                                             st.save_prefs();
                                             cx.notify();
                                         });
                                         cx.emit(WorkbenchActionEvent::PreferencesChanged);
                                     })),
-                            )
-                            .child(
-                                Button::new("wl-open-settings")
-                                    .icon(LucideIcon::Settings)
-                                    .label("All Settings")
-                                    .small()
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSettings))),
                             ),
                     ),
             )
@@ -476,7 +276,7 @@ impl Render for WelcomePanel {
 }
 
 // ============================================================================
-// 3. Table Browser Panel (Center Dock — WHERE bar, ORDER BY, LIMIT, Pagination, Table <-> JSON)
+// 2. Table Browser Panel (WHERE bar, ORDER BY, LIMIT, Pagination, Table <-> JSON)
 // ============================================================================
 
 pub struct TableBrowserPanel {
@@ -505,6 +305,12 @@ impl TableBrowserPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let default_limit = store
+            .read(cx)
+            .registry
+            .setting_string("dbclient.defaultLimit", "200")
+            .parse::<usize>()
+            .unwrap_or(200);
         let where_input = cx.new(|cx| InputState::new(window, cx).placeholder("WHERE clause (e.g. status = 'paid' AND total_cents > 10000)"));
         let order_input = cx.new(|cx| InputState::new(window, cx).placeholder("ORDER BY (e.g. id DESC)"));
         let json_editor = cx.new(|cx| {
@@ -528,7 +334,7 @@ impl TableBrowserPanel {
             table_name,
             where_input: where_input.clone(),
             order_input: order_input.clone(),
-            limit: 200,
+            limit: default_limit,
             page: 0,
             json_mode: false,
             table_state: table_state.clone(),
@@ -617,15 +423,13 @@ impl TableBrowserPanel {
                     tbl.delegate_mut().set_result(data);
                     tbl.refresh(cx);
                 });
-                self.json_editor.update(cx, |ed, cx| {
-                    ed.set_value(json_pretty, window, cx);
-                });
+                self.json_editor.update(cx, |ed, cx| ed.set_value(json_pretty, window, cx));
                 cx.emit(WorkbenchActionEvent::LogsUpdated);
             }
             Err(e) => {
                 self.status = format!("Error: {e}");
                 self.store.update(cx, |st, cx| {
-                    st.push_log(format!("Query error on '{}': {e}", self.table_name));
+                    st.push_problem(format!("Query error on '{}': {e}", self.table_name));
                     cx.notify();
                 });
                 cx.emit(WorkbenchActionEvent::LogsUpdated);
@@ -649,6 +453,7 @@ impl Panel for TableBrowserPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         tab_title_with_icon(LucideIcon::Table2, self.table_name.clone())
     }
+    fn zoom_control(&self, _: &App) -> Option<PanelControl> { Some(PanelControl::Toolbar) }
 }
 
 impl Render for TableBrowserPanel {
@@ -660,7 +465,6 @@ impl Render for TableBrowserPanel {
         v_flex()
             .size_full()
             .child(
-                // DataGrip / DBeaver style top WHERE + ORDER BY filter bar
                 h_flex()
                     .px_2()
                     .py_1p5()
@@ -670,12 +474,13 @@ impl Render for TableBrowserPanel {
                     .border_color(border)
                     .items_center()
                     .child(Icon::new(LucideIcon::Funnel).xsmall().text_color(muted))
-                    .child(div().flex_1().min_w(px(180.)).child(Input::new(&self.where_input).xsmall()))
-                    .child(div().w(px(190.)).child(Input::new(&self.order_input).xsmall()))
+                    .child(div().flex_1().min_w(px(160.)).child(Input::new(&self.where_input).xsmall()))
+                    .child(div().w(px(180.)).child(Input::new(&self.order_input).xsmall()))
                     .child(
                         Button::new("tbl-apply")
                             .icon(LucideIcon::Play)
                             .label("Apply")
+                            .tooltip("Run WHERE and ORDER BY filter")
                             .primary()
                             .xsmall()
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -699,6 +504,7 @@ impl Render for TableBrowserPanel {
                     .child(
                         Button::new("tbl-limit")
                             .label(format!("LIMIT {}", self.limit))
+                            .tooltip("Cycle page row limit")
                             .ghost()
                             .xsmall()
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -709,14 +515,13 @@ impl Render for TableBrowserPanel {
                     .child(
                         Button::new("tbl-refresh")
                             .icon(LucideIcon::RefreshCw)
-                            .tooltip("Refresh")
+                            .tooltip("Reload table")
                             .ghost()
                             .xsmall()
                             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                     ),
             )
             .child(
-                // Secondary toolbar: Table/JSON toggle, Copy exports, Pagination
                 h_flex()
                     .px_2()
                     .py_1()
@@ -732,6 +537,7 @@ impl Render for TableBrowserPanel {
                                 Button::new("tbl-mode-grid")
                                     .icon(LucideIcon::Table2)
                                     .label("Table")
+                                    .tooltip("View as spreadsheet grid")
                                     .xsmall()
                                     .when(!self.json_mode, |b| b.primary())
                                     .on_click(cx.listener(|this, _, _, cx| { this.json_mode = false; cx.notify(); })),
@@ -740,6 +546,7 @@ impl Render for TableBrowserPanel {
                                 Button::new("tbl-mode-json")
                                     .icon(LucideIcon::Braces)
                                     .label("JSON")
+                                    .tooltip("View as formatted selectable JSON")
                                     .xsmall()
                                     .when(self.json_mode, |b| b.primary())
                                     .on_click(cx.listener(|this, _, _, cx| { this.json_mode = true; cx.notify(); })),
@@ -748,35 +555,38 @@ impl Render for TableBrowserPanel {
                                 Button::new("tbl-copy-csv")
                                     .icon(LucideIcon::Copy)
                                     .label("CSV")
+                                    .tooltip("Copy visible rows as CSV")
                                     .ghost()
                                     .xsmall()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let csv = this.table_state.read(cx).delegate().result.to_delimited(',');
                                         cx.write_to_clipboard(ClipboardItem::new_string(csv));
-                                        cx.emit(WorkbenchActionEvent::StatusMessage("Copied CSV to clipboard".into()));
+                                        cx.emit(WorkbenchActionEvent::StatusMessage("Copied CSV".into()));
                                     })),
                             )
                             .child(
                                 Button::new("tbl-copy-json")
                                     .label("JSON")
+                                    .tooltip("Copy visible rows as JSON")
                                     .ghost()
                                     .xsmall()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let j = this.table_state.read(cx).delegate().result.to_json_pretty();
                                         cx.write_to_clipboard(ClipboardItem::new_string(j));
-                                        cx.emit(WorkbenchActionEvent::StatusMessage("Copied JSON to clipboard".into()));
+                                        cx.emit(WorkbenchActionEvent::StatusMessage("Copied JSON".into()));
                                     })),
                             )
                             .child(
                                 Button::new("tbl-copy-sql")
                                     .label("SQL")
+                                    .tooltip("Copy visible rows as SQL INSERT statements")
                                     .ghost()
                                     .xsmall()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let engine = this.store.read(cx).find_connection(&this.conn_id).map(|c| c.engine).unwrap_or(EngineKind::Sqlite);
                                         let sql = this.table_state.read(cx).delegate().result.to_sql_inserts(&this.table_name, engine);
                                         cx.write_to_clipboard(ClipboardItem::new_string(sql));
-                                        cx.emit(WorkbenchActionEvent::StatusMessage("Copied SQL INSERTs to clipboard".into()));
+                                        cx.emit(WorkbenchActionEvent::StatusMessage("Copied SQL INSERTs".into()));
                                     })),
                             ),
                     )
@@ -788,6 +598,7 @@ impl Render for TableBrowserPanel {
                             .child(
                                 Button::new("tbl-prev")
                                     .icon(LucideIcon::ChevronLeft)
+                                    .tooltip("Previous page")
                                     .ghost()
                                     .xsmall()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -797,6 +608,7 @@ impl Render for TableBrowserPanel {
                             .child(
                                 Button::new("tbl-next")
                                     .icon(LucideIcon::ChevronRight)
+                                    .tooltip("Next page")
                                     .ghost()
                                     .xsmall()
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -817,7 +629,7 @@ impl Render for TableBrowserPanel {
 }
 
 // ============================================================================
-// 4. SQL Console Panel (Center Dock — syntax-highlighted Editor + resizable result grid)
+// 3. SQL Console Panel
 // ============================================================================
 
 pub struct SqlConsolePanel {
@@ -833,7 +645,7 @@ pub struct SqlConsolePanel {
 
 impl SqlConsolePanel {
     pub fn new(store: Entity<WorkbenchStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let initial_sql = "-- Write SQL against the active connection (click Run or press Cmd/Ctrl+Enter)\nSELECT o.order_number, g.name AS organization, o.status, o.total_cents, o.currency, o.metadata_json\nFROM orders o\nJOIN organizations g ON g.id = o.org_id\nORDER BY o.total_cents DESC;";
+        let initial_sql = "-- Execute SQL against the active connection\nSELECT o.order_number, g.name AS organization, o.status, o.total_cents, o.currency, o.metadata_json\nFROM orders o\nJOIN organizations g ON g.id = o.org_id\nORDER BY o.total_cents DESC;";
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("sql".to_string())
@@ -904,7 +716,7 @@ impl SqlConsolePanel {
             Err(e) => {
                 self.status = format!("Error: {e}");
                 self.store.update(cx, |st, cx| {
-                    st.push_log(format!("SQL error: {e}"));
+                    st.push_problem(format!("SQL error: {e}"));
                     cx.notify();
                 });
                 cx.emit(WorkbenchActionEvent::LogsUpdated);
@@ -956,6 +768,7 @@ impl Render for SqlConsolePanel {
                                 Button::new("sql-run")
                                     .icon(LucideIcon::Play)
                                     .label("Run")
+                                    .tooltip("Execute SQL query")
                                     .primary()
                                     .xsmall()
                                     .on_click(cx.listener(|this, _, window, cx| this.run_sql(window, cx))),
@@ -1017,7 +830,7 @@ impl Render for SqlConsolePanel {
 }
 
 // ============================================================================
-// 5. API Client Panel (Real HTTP requests + selectable JSON response)
+// 4. API Client Panel (Requires ext-api-client + driver-http-rest)
 // ============================================================================
 
 pub struct ApiClientPanel {
@@ -1046,7 +859,7 @@ impl ApiClientPanel {
             EditorState::new(window, cx)
                 .language("json".to_string())
                 .line_number(true)
-                .default_value("// Click Send to execute a live HTTP request")
+                .default_value("// Click Send to execute an HTTP request using the HTTP REST Driver")
         });
         Self {
             focus_handle: cx.focus_handle(),
@@ -1060,6 +873,16 @@ impl ApiClientPanel {
     }
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let has_driver = self.store.read(cx).registry.is_enabled("driver-http-rest");
+        if !has_driver {
+            self.status = "HTTP REST Driver required".to_string();
+            self.response_editor.update(cx, |ed, cx| {
+                ed.set_value("// Install 'driver-http-rest' from Extensions to execute HTTP requests.".to_string(), window, cx);
+            });
+            cx.emit(WorkbenchActionEvent::StatusMessage("Install HTTP REST Driver (driver-http-rest) first".into()));
+            cx.notify();
+            return;
+        }
         let url = self.url_input.read(cx).value().to_string();
         let body_raw = self.body_editor.read(cx).value().to_string();
         let body = if body_raw.trim().is_empty() || self.method == "GET" { None } else { Some(body_raw.as_str()) };
@@ -1107,10 +930,48 @@ impl Panel for ApiClientPanel {
 
 impl Render for ApiClientPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (has_driver, http_manifest) = {
+            let st = self.store.read(cx);
+            (st.registry.is_enabled("driver-http-rest"), st.find_catalog_manifest("driver-http-rest"))
+        };
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
+        let warn = cx.theme().warning;
+
         v_flex()
             .size_full()
+            .when(!has_driver, |el| {
+                el.child(
+                    h_flex()
+                        .px_3()
+                        .py_2()
+                        .gap_2()
+                        .bg(cx.theme().secondary)
+                        .border_b_1()
+                        .border_color(warn)
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .child(Icon::new(LucideIcon::TriangleAlert).small().text_color(warn))
+                                .child(div().text_xs().text_color(cx.theme().foreground).child("No HTTP driver installed yet. Install 'driver-http-rest' (attaches to API Client) to send live requests.")),
+                        )
+                        .when_some(http_manifest.clone(), |row, m| {
+                            row.child(
+                                Button::new("api-install-driver")
+                                    .icon(LucideIcon::Download)
+                                    .label("Install HTTP Driver")
+                                    .primary()
+                                    .xsmall()
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        cx.emit(WorkbenchActionEvent::InstallPackage(m.clone()));
+                                    })),
+                            )
+                        }),
+                )
+            })
             .child(
                 h_flex()
                     .p_2()
@@ -1121,6 +982,7 @@ impl Render for ApiClientPanel {
                     .child(
                         Button::new("api-method")
                             .label(self.method.clone())
+                            .tooltip("Cycle HTTP method")
                             .xsmall()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.method = match this.method.as_str() {
@@ -1155,421 +1017,7 @@ impl Render for ApiClientPanel {
 }
 
 // ============================================================================
-// 6. Marketplace Panel (Live sync from https://aaclient.cc.cd/api/v1/marketplace)
-// ============================================================================
-
-pub struct MarketplacePanel {
-    focus_handle: FocusHandle,
-    store: Entity<WorkbenchStore>,
-    search_input: Entity<InputState>,
-    kind_filter: String,
-    query: String,
-    _subs: Vec<Subscription>,
-}
-
-impl MarketplacePanel {
-    pub fn new(store: Entity<WorkbenchStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search drivers, extensions, themes..."));
-        let _subs = vec![cx.subscribe_in(&search_input, window, |this, s, ev: &InputEvent, _, cx| {
-            if matches!(ev, InputEvent::Change) {
-                this.query = s.read(cx).value().to_string();
-                cx.notify();
-            }
-        })];
-        let mut p = Self {
-            focus_handle: cx.focus_handle(),
-            store,
-            search_input,
-            kind_filter: "all".to_string(),
-            query: String::new(),
-            _subs,
-        };
-        p.refresh(cx);
-        p
-    }
-
-    fn refresh(&mut self, cx: &mut Context<Self>) {
-        let url = self.store.read(cx).prefs.marketplace_url.clone();
-        match fetch_marketplace(&url) {
-            Ok(items) => {
-                let count = items.len();
-                self.store.update(cx, |st, cx| {
-                    st.marketplace = items;
-                    st.marketplace_status = format!("Synced {count} packages from {url}");
-                    st.push_log(st.marketplace_status.clone());
-                    cx.notify();
-                });
-            }
-            Err(e) => {
-                self.store.update(cx, |st, cx| {
-                    st.marketplace_status = format!("Sync failed: {e}");
-                    st.push_log(st.marketplace_status.clone());
-                    cx.notify();
-                });
-            }
-        }
-        cx.emit(WorkbenchActionEvent::LogsUpdated);
-        cx.notify();
-    }
-}
-
-impl EventEmitter<PanelEvent> for MarketplacePanel {}
-impl EventEmitter<WorkbenchActionEvent> for MarketplacePanel {}
-impl Focusable for MarketplacePanel {
-    fn focus_handle(&self, _: &App) -> FocusHandle { self.focus_handle.clone() }
-}
-impl BasePanel for MarketplacePanel {
-    fn panel_name(&self) -> &'static str { "marketplace" }
-    fn dump(&self, _: &App) -> gpui_kit::base::dock::PanelState { gpui_kit::base::dock::PanelState::new(self.panel_name()) }
-}
-impl Panel for MarketplacePanel {
-    fn tab_name(&self, _: &App) -> Option<SharedString> { Some("Marketplace".into()) }
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        tab_title_with_icon(LucideIcon::Store, "Marketplace")
-    }
-}
-
-impl Render for MarketplacePanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (items, status) = {
-            let st = self.store.read(cx);
-            (st.marketplace.clone(), st.marketplace_status.clone())
-        };
-        let q = self.query.trim().to_ascii_lowercase();
-        let filtered: Vec<_> = items
-            .into_iter()
-            .filter(|p| {
-                (self.kind_filter == "all" || p.kind == self.kind_filter)
-                    && (q.is_empty()
-                        || p.name.to_ascii_lowercase().contains(&q)
-                        || p.description.to_ascii_lowercase().contains(&q)
-                        || p.id.to_ascii_lowercase().contains(&q))
-            })
-            .collect();
-        let border = cx.theme().border;
-        let card = cx.theme().secondary;
-        let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
-        let accent = cx.theme().primary;
-
-        v_flex()
-            .size_full()
-            .child(
-                h_flex()
-                    .p_2()
-                    .gap_2()
-                    .border_b_1()
-                    .border_color(border)
-                    .bg(card)
-                    .items_center()
-                    .child(div().flex_1().child(Input::new(&self.search_input).xsmall()))
-                    .children(["all", "driver", "extension", "theme"].into_iter().map(|k| {
-                        Button::new(SharedString::from(format!("mkt-k-{k}")))
-                            .label(k)
-                            .xsmall()
-                            .when(self.kind_filter == k, |b| b.primary())
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.kind_filter = k.to_string();
-                                cx.notify();
-                            }))
-                    }))
-                    .child(
-                        Button::new("mkt-refresh")
-                            .icon(LucideIcon::RefreshCw)
-                            .label("Refresh")
-                            .xsmall()
-                            .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-                    ),
-            )
-            .child(div().px_3().py_1().text_xs().text_color(muted).child(status))
-            .child(
-                v_flex()
-                    .id("mkt-scroll")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p_3()
-                    .gap_2()
-                    .children(filtered.into_iter().map(|pkg| {
-                        let icon = match pkg.kind.as_str() {
-                            "driver" => LucideIcon::Plug,
-                            "theme" => LucideIcon::Palette,
-                            _ => LucideIcon::Package,
-                        };
-                        let repo_url = pkg.repo_url.clone();
-                        h_flex()
-                            .p_3()
-                            .gap_3()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(border)
-                            .bg(card)
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                h_flex()
-                                    .gap_3()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .items_center()
-                                    .child(Icon::new(icon).text_color(accent))
-                                    .child(
-                                        v_flex()
-                                            .min_w_0()
-                                            .gap_0p5()
-                                            .child(
-                                                h_flex()
-                                                    .gap_2()
-                                                    .items_center()
-                                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(pkg.name.clone()))
-                                                    .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(muted).child(format!("v{}", pkg.latest_version)))
-                                                    .when(pkg.verified, |el| el.child(Icon::new(LucideIcon::BadgeCheck).xsmall().text_color(accent))),
-                                            )
-                                            .child(div().text_xs().text_color(muted).truncate().child(pkg.description.clone())),
-                                    ),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1p5()
-                                    .child(
-                                        Button::new(SharedString::from(format!("mkt-open-{}", pkg.id)))
-                                            .icon(LucideIcon::ExternalLink)
-                                            .label("Repo")
-                                            .ghost()
-                                            .xsmall()
-                                            .on_click(move |_, _, cx| cx.open_url(&repo_url)),
-                                    ),
-                            )
-                    })),
-            )
-    }
-}
-
-// ============================================================================
-// 7. Settings & Theme Studio Panel
-// ============================================================================
-
-pub struct SettingsPanel {
-    focus_handle: FocusHandle,
-    store: Entity<WorkbenchStore>,
-}
-
-impl SettingsPanel {
-    pub fn new(store: Entity<WorkbenchStore>, cx: &mut Context<Self>) -> Self {
-        Self { focus_handle: cx.focus_handle(), store }
-    }
-}
-
-impl EventEmitter<PanelEvent> for SettingsPanel {}
-impl EventEmitter<WorkbenchActionEvent> for SettingsPanel {}
-impl Focusable for SettingsPanel {
-    fn focus_handle(&self, _: &App) -> FocusHandle { self.focus_handle.clone() }
-}
-impl BasePanel for SettingsPanel {
-    fn panel_name(&self) -> &'static str { "settings" }
-    fn dump(&self, _: &App) -> gpui_kit::base::dock::PanelState { gpui_kit::base::dock::PanelState::new(self.panel_name()) }
-}
-impl Panel for SettingsPanel {
-    fn tab_name(&self, _: &App) -> Option<SharedString> { Some("Settings".into()) }
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        tab_title_with_icon(LucideIcon::Settings, "Settings")
-    }
-}
-
-impl Render for SettingsPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (prefs, release_status) = {
-            let st = self.store.read(cx);
-            (st.prefs.clone(), st.release_status.clone())
-        };
-        let border = cx.theme().border;
-        let card = cx.theme().secondary;
-        let fg = cx.theme().foreground;
-        let muted = cx.theme().muted_foreground;
-
-        v_flex()
-            .id("settings-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .p_6()
-            .gap_4()
-            .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(fg).child("Settings & Appearance Studio"))
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .bg(card)
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Theme, Density & Corner Rounding"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .child(
-                                Button::new("set-dark")
-                                    .icon(LucideIcon::Moon)
-                                    .label("Dark Mode")
-                                    .small()
-                                    .when(prefs.dark_mode, |b| b.primary())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.store.update(cx, |st, cx| { st.prefs.dark_mode = true; st.save_prefs(); cx.notify(); });
-                                        cx.emit(WorkbenchActionEvent::PreferencesChanged);
-                                    })),
-                            )
-                            .child(
-                                Button::new("set-light")
-                                    .icon(LucideIcon::Sun)
-                                    .label("Light Mode")
-                                    .small()
-                                    .when(!prefs.dark_mode, |b| b.primary())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.store.update(cx, |st, cx| { st.prefs.dark_mode = false; st.save_prefs(); cx.notify(); });
-                                        cx.emit(WorkbenchActionEvent::PreferencesChanged);
-                                    })),
-                            )
-                            .children([DensityPreset::Compact, DensityPreset::Normal, DensityPreset::Relaxed].into_iter().map(|d| {
-                                Button::new(SharedString::from(format!("set-d-{d:?}")))
-                                    .label(format!("{d:?}"))
-                                    .small()
-                                    .when(prefs.density == d, |b| b.primary())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.store.update(cx, |st, cx| { st.prefs.density = d; st.save_prefs(); cx.notify(); });
-                                        cx.emit(WorkbenchActionEvent::PreferencesChanged);
-                                    }))
-                            }))
-                            .children([0.0f32, 4.0, 6.0, 10.0, 14.0].into_iter().map(|r| {
-                                Button::new(SharedString::from(format!("set-r-{r}")))
-                                    .label(format!("Radius {r:.0}px"))
-                                    .small()
-                                    .when((prefs.radius_px - r).abs() < 0.1, |b| b.primary())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.store.update(cx, |st, cx| { st.prefs.radius_px = r; st.save_prefs(); cx.notify(); });
-                                        cx.emit(WorkbenchActionEvent::PreferencesChanged);
-                                    }))
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .bg(card)
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Keyboard Profile"))
-                    .child(
-                        h_flex().gap_2().flex_wrap().children(
-                            [KeymapPreset::Standard, KeymapPreset::VsCode, KeymapPreset::Zed, KeymapPreset::DataGrip, KeymapPreset::DBeaver]
-                                .into_iter()
-                                .map(|kp| {
-                                    Button::new(SharedString::from(format!("set-kp-{}", kp.label())))
-                                        .label(kp.label())
-                                        .small()
-                                        .when(prefs.keymap == kp, |b| b.primary())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.store.update(cx, |st, cx| { st.prefs.keymap = kp; st.save_prefs(); cx.notify(); });
-                                            cx.emit(WorkbenchActionEvent::PreferencesChanged);
-                                        }))
-                                }),
-                        ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .bg(card)
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Developer Mode, Crash Reports & Telemetry"))
-                    .child(
-                        Switch::new("sw-dev")
-                            .checked(prefs.developer_mode)
-                            .label("Developer Mode (local extension loading)")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.store.update(cx, |st, cx| { st.prefs.developer_mode = *checked; st.save_prefs(); cx.notify(); });
-                            })),
-                    )
-                    .child(
-                        Switch::new("sw-crash")
-                            .checked(prefs.crash_reports_enabled)
-                            .label("Enable crash reports (https://aaclient.cc.cd/api/v1/crashes)")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.store.update(cx, |st, cx| { st.prefs.crash_reports_enabled = *checked; st.save_prefs(); cx.notify(); });
-                            })),
-                    )
-                    .child(
-                        Switch::new("sw-tel")
-                            .checked(prefs.telemetry_enabled)
-                            .label("Enable anonymous usage telemetry (optional)")
-                            .on_click(cx.listener(|this, checked, _, cx| {
-                                this.store.update(cx, |st, cx| { st.prefs.telemetry_enabled = *checked; st.save_prefs(); cx.notify(); });
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_2()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .bg(card)
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Updates & Releases"))
-                    .child(div().text_xs().text_color(muted).child(release_status))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(
-                                Button::new("set-check-upd")
-                                    .icon(LucideIcon::Download)
-                                    .label("Check for Updates")
-                                    .small()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let url = this.store.read(cx).prefs.release_manifest_url.clone();
-                                        let msg = match fetch_release_manifest(&url) {
-                                            Ok(m) => {
-                                                let cur = env!("CARGO_PKG_VERSION");
-                                                let text = if m.version == cur {
-                                                    format!("Up to date (v{cur})")
-                                                } else {
-                                                    format!("Latest: {} (current v{cur})", m.tag_name)
-                                                };
-                                                this.store.update(cx, |st, cx| {
-                                                    st.latest_release = Some(m);
-                                                    st.release_status = text.clone();
-                                                    cx.notify();
-                                                });
-                                                text
-                                            }
-                                            Err(e) => {
-                                                let t = format!("Update check failed: {e}");
-                                                this.store.update(cx, |st, cx| { st.release_status = t.clone(); cx.notify(); });
-                                                t
-                                            }
-                                        };
-                                        cx.emit(WorkbenchActionEvent::StatusMessage(msg));
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("set-open-dl")
-                                    .icon(LucideIcon::ExternalLink)
-                                    .label("Downloads Portal")
-                                    .ghost()
-                                    .small()
-                                    .on_click(|_, _, cx| cx.open_url("https://aaclient.cc.cd/downloads")),
-                            ),
-                    ),
-            )
-    }
-}
-
-// ============================================================================
-// 8. Inspector Panel (Right Dock — 100% selectable cell/JSON viewer)
+// 5. Inspector Panel (Secondary Side Bar — selectable cell & JSON viewer)
 // ============================================================================
 
 pub struct InspectorPanel {
@@ -1645,11 +1093,11 @@ impl Render for InspectorPanel {
                     .child(
                         Button::new("ins-copy")
                             .icon(LucideIcon::Copy)
+                            .tooltip("Copy inspected content")
                             .ghost()
                             .xsmall()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let txt = this.editor.read(cx).value().to_string();
-                                cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                cx.write_to_clipboard(ClipboardItem::new_string(this.editor.read(cx).value().to_string()));
                             })),
                     ),
             )
@@ -1658,7 +1106,7 @@ impl Render for InspectorPanel {
 }
 
 // ============================================================================
-// 9. Output & Logs Panel (Bottom Dock — selectable dynamic logs)
+// 6. Output & Problems Panels (Bottom Dock)
 // ============================================================================
 
 pub struct OutputPanel {
@@ -1697,7 +1145,7 @@ impl BasePanel for OutputPanel {
 impl Panel for OutputPanel {
     fn tab_name(&self, _: &App) -> Option<SharedString> { Some("Output".into()) }
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        tab_title_with_icon(LucideIcon::Terminal, "Output")
+        tab_title_with_icon(LucideIcon::FileText, "Output")
     }
 }
 
@@ -1720,8 +1168,7 @@ impl Render for OutputPanel {
                             .ghost()
                             .xsmall()
                             .on_click(cx.listener(|this, _, _, cx| {
-                                let txt = this.editor.read(cx).value().to_string();
-                                cx.write_to_clipboard(ClipboardItem::new_string(txt));
+                                cx.write_to_clipboard(ClipboardItem::new_string(this.editor.read(cx).value().to_string()));
                             })),
                     )
                     .child(
@@ -1740,8 +1187,75 @@ impl Render for OutputPanel {
     }
 }
 
+pub struct ProblemsPanel {
+    focus_handle: FocusHandle,
+    store: Entity<WorkbenchStore>,
+    editor: Entity<EditorState>,
+}
+
+impl ProblemsPanel {
+    pub fn new(store: Entity<WorkbenchStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let initial = store.read(cx).problems_text();
+        let editor = cx.new(|cx| {
+            EditorState::new(window, cx)
+                .line_number(true)
+                .soft_wrap(true)
+                .default_value(initial)
+        });
+        Self { focus_handle: cx.focus_handle(), store, editor }
+    }
+
+    pub fn sync_from_store(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.store.read(cx).problems_text();
+        self.editor.update(cx, |ed, cx| ed.set_value(text, window, cx));
+        cx.notify();
+    }
+}
+
+impl EventEmitter<PanelEvent> for ProblemsPanel {}
+impl Focusable for ProblemsPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle { self.focus_handle.clone() }
+}
+impl BasePanel for ProblemsPanel {
+    fn panel_name(&self) -> &'static str { "problems" }
+    fn dump(&self, _: &App) -> gpui_kit::base::dock::PanelState { gpui_kit::base::dock::PanelState::new(self.panel_name()) }
+}
+impl Panel for ProblemsPanel {
+    fn tab_name(&self, _: &App) -> Option<SharedString> { Some("Problems".into()) }
+    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        tab_title_with_icon(LucideIcon::TriangleAlert, "Problems")
+    }
+}
+
+impl Render for ProblemsPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .size_full()
+            .child(
+                h_flex()
+                    .px_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .justify_end()
+                    .child(
+                        Button::new("prob-clear")
+                            .icon(LucideIcon::Trash)
+                            .label("Clear")
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.store.update(cx, |st, cx| { st.problems.clear(); cx.notify(); });
+                                this.sync_from_store(window, cx);
+                            })),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).readonly(true).bordered(false)))
+    }
+}
+
 // ============================================================================
-// 10. MCP Server Panel (Bottom Dock)
+// 7. MCP Server Panel
 // ============================================================================
 
 pub struct McpPanel {

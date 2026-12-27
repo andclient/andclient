@@ -1,8 +1,9 @@
 //! Real database, key-value, ClickHouse HTTP, and REST API execution drivers.
 
 use andclient_core::{
-    CellValue, ColumnInfo, ConnProfile, CoreError, EngineKind, MarketplacePackage, QueryResult,
-    ReleaseManifest, TableInfo, ensure_read_only_sql,
+    CellValue, ColumnInfo, ConnProfile, CoreError, EngineKind, MarketplacePackage,
+    PackageManifest, QueryResult, ReleaseManifest, TableInfo, ensure_read_only_sql,
+    package_cache_dir, sha256_hex,
 };
 use mysql_async::prelude::Queryable as _;
 use redis::AsyncCommands as _;
@@ -12,15 +13,20 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[allow(deprecated)]
 pub fn init_tls() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
+#[allow(deprecated)]
 fn tls_client_config() -> rustls::ClientConfig {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    rustls::ClientConfig::builder()
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("valid TLS protocol versions")
         .with_root_certificates(roots)
         .with_no_client_auth()
 }
@@ -640,35 +646,35 @@ pub fn http_request(
     let m = method.to_ascii_uppercase();
     let mut resp = match m.as_str() {
         "GET" => {
-            let mut req = agent.get(url).header("User-Agent", "andclient/0.1.0");
+            let mut req = agent.get(url).header("User-Agent", concat!("andclient/", env!("CARGO_PKG_VERSION")));
             for (k, v) in headers {
                 req = req.header(k, v);
             }
             req.call()
         }
         "DELETE" => {
-            let mut req = agent.delete(url).header("User-Agent", "andclient/0.1.0");
+            let mut req = agent.delete(url).header("User-Agent", concat!("andclient/", env!("CARGO_PKG_VERSION")));
             for (k, v) in headers {
                 req = req.header(k, v);
             }
             req.call()
         }
         "POST" => {
-            let mut req = agent.post(url).header("User-Agent", "andclient/0.1.0");
+            let mut req = agent.post(url).header("User-Agent", concat!("andclient/", env!("CARGO_PKG_VERSION")));
             for (k, v) in headers {
                 req = req.header(k, v);
             }
             if let Some(b) = body { req.send(b) } else { req.send_empty() }
         }
         "PUT" => {
-            let mut req = agent.put(url).header("User-Agent", "andclient/0.1.0");
+            let mut req = agent.put(url).header("User-Agent", concat!("andclient/", env!("CARGO_PKG_VERSION")));
             for (k, v) in headers {
                 req = req.header(k, v);
             }
             if let Some(b) = body { req.send(b) } else { req.send_empty() }
         }
         "PATCH" => {
-            let mut req = agent.patch(url).header("User-Agent", "andclient/0.1.0");
+            let mut req = agent.patch(url).header("User-Agent", concat!("andclient/", env!("CARGO_PKG_VERSION")));
             for (k, v) in headers {
                 req = req.header(k, v);
             }
@@ -713,4 +719,103 @@ pub fn fetch_release_manifest(url: &str) -> Result<ReleaseManifest, CoreError> {
         return Err(CoreError::Connection(format!("Release manifest HTTP {}", resp.status)));
     }
     Ok(serde_json::from_str(&resp.body)?)
+}
+
+/// Fetches full Manifest v2 package definitions from `/api/v1/marketplace/registry.json`
+/// (with graceful fallback to `/api/v1/marketplace` summary items).
+pub fn fetch_marketplace_manifests(endpoint: &str) -> Result<Vec<PackageManifest>, CoreError> {
+    let resp = http_request("GET", endpoint, &BTreeMap::new(), None)?;
+    if resp.status >= 400 {
+        return Err(CoreError::Connection(format!("Marketplace HTTP {}", resp.status)));
+    }
+    let root: Value = serde_json::from_str(&resp.body)?;
+    if let Some(arr) = root.get("packages").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for pkg in arr {
+            // Prefer latest release's full embedded manifest if present
+            if let Some(m) = pkg
+                .get("releases")
+                .and_then(Value::as_array)
+                .and_then(|r| r.first())
+                .and_then(|rel| rel.get("manifest"))
+                .and_then(|v| serde_json::from_value::<PackageManifest>(v.clone()).ok())
+            {
+                let mut merged = m;
+                if let Some(ver) = pkg.get("latest_version").and_then(Value::as_str) {
+                    merged.version = ver.to_string();
+                }
+                if pkg.get("verified").and_then(Value::as_bool) == Some(true) {
+                    merged.verified = true;
+                }
+                out.push(merged);
+            } else if let Ok(m) = serde_json::from_value::<PackageManifest>(pkg.clone()) {
+                out.push(m);
+            }
+        }
+        return Ok(out);
+    }
+    if let Some(arr) = root.get("items").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for item in arr {
+            if let Some(m) = item
+                .get("manifest")
+                .and_then(|v| serde_json::from_value::<PackageManifest>(v.clone()).ok())
+            {
+                out.push(m);
+            } else if let Ok(m) = serde_json::from_value::<PackageManifest>(item.clone()) {
+                out.push(m);
+            }
+        }
+        return Ok(out);
+    }
+    Ok(Vec::new())
+}
+
+/// Caches a package manifest (and optional remote archive when `download_url` is set) locally with SHA-256 verification.
+pub fn download_and_cache_package(manifest: &PackageManifest) -> Result<(String, Option<String>), CoreError> {
+    let dir = package_cache_dir(manifest.kind, &manifest.id, &manifest.version);
+    std::fs::create_dir_all(&dir)?;
+    let manifest_path = dir.join("manifest.json");
+    let manifest_bytes = serde_json::to_vec_pretty(manifest)?;
+    std::fs::write(&manifest_path, &manifest_bytes)?;
+    let mut verified_hash: Option<String> = None;
+
+    if let Some(url) = manifest.download_url.as_deref().filter(|u| u.starts_with("https://")) {
+        let config = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false)
+            .build();
+        let agent: ureq::Agent = config.into();
+        if let Ok(mut resp) = agent
+            .get(url)
+            .header("User-Agent", concat!("andclient/", env!("CARGO_PKG_VERSION")))
+            .call()
+            && resp.status().as_u16() < 400
+            && let Ok(bytes) = resp.body_mut().read_to_vec()
+        {
+            let actual = sha256_hex(&bytes);
+            if let Some(expected) = manifest.sha256.as_deref().filter(|s| !s.is_empty())
+                && !expected.eq_ignore_ascii_case(&actual)
+            {
+                return Err(CoreError::Invalid(format!(
+                    "Package checksum mismatch for {}: expected {expected}, got {actual}",
+                    manifest.id
+                )));
+            }
+            let file_name = url.rsplit('/').next().unwrap_or("package.tar.gz");
+            std::fs::write(dir.join(file_name), &bytes)?;
+            verified_hash = Some(actual);
+        }
+    }
+    Ok((dir.display().to_string(), verified_hash))
+}
+
+pub fn report_package_download(marketplace_url: &str, pkg_id: &str) {
+    let origin = marketplace_url
+        .split("/api/")
+        .next()
+        .unwrap_or("https://aaclient.cc.cd")
+        .trim_end_matches('/');
+    let url = format!("{origin}/api/v1/marketplace/{pkg_id}/download");
+    let _ = http_request("POST", &url, &BTreeMap::new(), None);
 }

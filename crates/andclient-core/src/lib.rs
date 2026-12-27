@@ -1,7 +1,11 @@
-//! Core models, SQL safety guards, filter query builders, exporters, persistence, and memory diagnostics.
+//! Core models, SQL safety guards, filter query builders, exporters, manifest registry, and memory diagnostics.
+
+pub mod registry;
+pub use registry::*;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use thiserror::Error;
@@ -89,6 +93,8 @@ pub struct ConnProfile {
     pub use_tls: bool,
     #[serde(default)]
     pub read_only: bool,
+    #[serde(default)]
+    pub extra_fields: BTreeMap<String, String>,
 }
 
 impl ConnProfile {
@@ -106,6 +112,7 @@ impl ConnProfile {
             url: String::new(),
             use_tls: false,
             read_only: false,
+            extra_fields: BTreeMap::new(),
         }
     }
 
@@ -391,20 +398,20 @@ pub enum DensityPreset {
 pub enum KeymapPreset {
     #[default]
     Standard,
-    VsCode,
-    Zed,
-    DataGrip,
-    DBeaver,
+    Classic,
+    Compact,
+    Grid,
+    Chord,
 }
 
 impl KeymapPreset {
     pub fn label(self) -> &'static str {
         match self {
             Self::Standard => "Standard",
-            Self::VsCode => "VS Code",
-            Self::Zed => "Zed",
-            Self::DataGrip => "DataGrip",
-            Self::DBeaver => "DBeaver",
+            Self::Classic => "Classic",
+            Self::Compact => "Compact",
+            Self::Grid => "Grid",
+            Self::Chord => "Chord",
         }
     }
 }
@@ -414,6 +421,8 @@ pub struct UiPreferences {
     pub onboarding_done: bool,
     pub dark_mode: bool,
     pub theme_name: String,
+    #[serde(default)]
+    pub active_theme_id: Option<String>,
     pub density: DensityPreset,
     pub radius_px: f32,
     pub font_size_px: f32,
@@ -433,6 +442,7 @@ impl Default for UiPreferences {
             onboarding_done: false,
             dark_mode: true,
             theme_name: "Default Dark".to_string(),
+            active_theme_id: None,
             density: DensityPreset::Normal,
             radius_px: 6.0,
             font_size_px: 13.0,
@@ -442,7 +452,7 @@ impl Default for UiPreferences {
             developer_mode: false,
             crash_reports_enabled: true,
             telemetry_enabled: false,
-            marketplace_url: "https://aaclient.cc.cd/api/v1/marketplace".to_string(),
+            marketplace_url: "https://aaclient.cc.cd/api/v1/marketplace/registry.json".to_string(),
             release_manifest_url: "https://aaclient.cc.cd/release-manifest.json".to_string(),
         }
     }
