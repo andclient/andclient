@@ -87,50 +87,27 @@ impl Panel for WelcomePanel {
 
 impl Render for WelcomePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (prefs, installed, counts, radius, ring_px, gap_px, gapped, focused) = {
+        let (prefs, installed, counts) = {
             let st = self.store.read(cx);
-            (
-                st.prefs.clone(),
-                st.registry.packages.clone(),
-                st.registry.counts(),
-                st.prefs.radius_px,
-                st.prefs.focus_ring_px,
-                st.prefs.dock_gap_px,
-                st.prefs.gapped_mode,
-                st.focused_pane == "center",
-            )
+            (st.prefs.clone(), st.registry.packages.clone(), st.registry.counts())
         };
         let ctrl_sz = control_size(prefs.density);
-        let bg = cx.theme().background;
         let card = cx.theme().secondary;
-        let border = if focused && ring_px > 0.0 { cx.theme().ring } else { cx.theme().border };
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let accent = cx.theme().primary;
 
-        div()
-            .size_full()
-            .when(gapped, |el| el.p(px(gap_px * 0.5)))
-            .bg(bg)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.store.update(cx, |st, _| st.focused_pane = "center".into());
-                cx.notify();
-            }))
-            .child(
         v_flex()
             .id("welcome-scroll")
             .size_full()
             .overflow_y_scroll()
             .bg(card)
-            .rounded(px(radius))
-            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
-            .border_color(border)
             .p_10()
             .items_center()
             .child(
                 v_flex()
                     .w_full()
-                    .max_w(px(920.))
+                    .max_w(px(940.))
                     .gap_8()
                     .child(
                         v_flex()
@@ -172,7 +149,7 @@ impl Render for WelcomePanel {
                             .child(
                                 v_flex()
                                     .flex_1()
-                                    .min_w(px(300.))
+                                    .min_w(px(280.))
                                     .gap_3()
                                     .child(
                                         h_flex()
@@ -187,20 +164,20 @@ impl Render for WelcomePanel {
                                             .child(
                                                 h_flex()
                                                     .id("wl-guide-cust")
-                                                    .p_3().gap_3().rounded_md().border_1().border_color(cx.theme().border).bg(cx.theme().background).cursor_pointer()
+                                                    .w_full().p_3().gap_3().rounded_md().border_1().border_color(cx.theme().border).bg(cx.theme().background).cursor_pointer()
                                                     .hover(|s| s.border_color(cx.theme().ring))
                                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenCustomizeLayout)))
                                                     .child(Icon::new(LucideIcon::SlidersHorizontal).small().text_color(accent))
-                                                    .child(v_flex().gap_0p5().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(fg).child("Customize Layout, Gaps & Themes")).child(div().text_xs().text_color(muted).child("Tune panel gaps, rounding, volcano tabs, High Contrast & density."))),
+                                                    .child(v_flex().flex_1().min_w_0().gap_0p5().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(fg).child("Customize Layout, Gaps & Themes")).child(div().text_xs().text_color(muted).child("Tune panel gaps, rounding, volcano tabs, High Contrast & density."))),
                                             )
                                             .child(
                                                 h_flex()
                                                     .id("wl-guide-term")
-                                                    .p_3().gap_3().rounded_md().border_1().border_color(cx.theme().border).bg(cx.theme().background).cursor_pointer()
+                                                    .w_full().p_3().gap_3().rounded_md().border_1().border_color(cx.theme().border).bg(cx.theme().background).cursor_pointer()
                                                     .hover(|s| s.border_color(cx.theme().ring))
                                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTerminal)))
                                                     .child(Icon::new(LucideIcon::SquareTerminal).small().text_color(Hsla::from(rgba(0xfbbf24ff))))
-                                                    .child(v_flex().gap_0p5().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(fg).child("Integrated Shell Terminal")).child(div().text_xs().text_color(muted).child("Run commands directly in the bottom panel with Ctrl+`."))),
+                                                    .child(v_flex().flex_1().min_w_0().gap_0p5().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(fg).child("Integrated Shell Terminal")).child(div().text_xs().text_color(muted).child("Run commands directly in the bottom panel with Ctrl+`."))),
                                             )
                                             .child(
                                                 h_flex()
@@ -230,24 +207,43 @@ impl Render for WelcomePanel {
                             .border_t_1()
                             .border_color(cx.theme().border)
                             .gap_2p5()
-                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("THEME & KEYMAP PROFILE"))
+                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("COLOR THEME & KEYMAP PROFILE"))
                             .child(
                                 h_flex()
                                     .gap_2()
                                     .flex_wrap()
                                     .items_center()
-                                    .child(Button::new("wl-mode-dark").icon(LucideIcon::Moon).label("Dark").with_size(ctrl_sz).when(prefs.dark_mode && !prefs.high_contrast && prefs.active_theme_id.is_none(), |b| b.primary()).on_click(cx.listener(|this, _, _, cx| {
-                                        this.store.update(cx, |st, cx| { st.prefs.dark_mode = true; st.prefs.high_contrast = false; st.prefs.active_theme_id = None; st.save_prefs(); cx.notify(); });
-                                        cx.emit(WorkbenchActionEvent::PreferencesChanged);
-                                    })))
-                                    .child(Button::new("wl-mode-hc").icon(LucideIcon::Sparkles).label("High Contrast").with_size(ctrl_sz).when(prefs.dark_mode && prefs.high_contrast && prefs.active_theme_id.is_none(), |b| b.primary()).on_click(cx.listener(|this, _, _, cx| {
-                                        this.store.update(cx, |st, cx| { st.prefs.dark_mode = true; st.prefs.high_contrast = true; st.prefs.active_theme_id = None; st.save_prefs(); cx.notify(); });
-                                        cx.emit(WorkbenchActionEvent::PreferencesChanged);
-                                    })))
-                                    .child(Button::new("wl-mode-light").icon(LucideIcon::Sun).label("Light").with_size(ctrl_sz).when(!prefs.dark_mode && prefs.active_theme_id.is_none(), |b| b.primary()).on_click(cx.listener(|this, _, _, cx| {
-                                        this.store.update(cx, |st, cx| { st.prefs.dark_mode = false; st.prefs.high_contrast = false; st.prefs.active_theme_id = None; st.save_prefs(); cx.notify(); });
-                                        cx.emit(WorkbenchActionEvent::PreferencesChanged);
-                                    })))
+                                    .children([
+                                        ("Volcano Cobalt", LucideIcon::Moon, "Cobalt"),
+                                        ("High Contrast", LucideIcon::Sparkles, "HC Dark"),
+                                        ("High Contrast Light", LucideIcon::Sun, "HC Light"),
+                                        ("Daylight Cobalt", LucideIcon::Sun, "Light"),
+                                        ("Obsidian Violet", LucideIcon::Palette, "Violet"),
+                                        ("Nordic Frost", LucideIcon::Palette, "Nordic"),
+                                    ].into_iter().map(|(preset, icon, short)| {
+                                        let active = prefs.active_theme_id.is_none() && prefs.theme_preset.eq_ignore_ascii_case(preset);
+                                        Button::new(SharedString::from(format!("wl-th-{preset}")))
+                                            .icon(icon)
+                                            .label(short)
+                                            .with_size(ctrl_sz)
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.ghost())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.store.update(cx, |st, cx| {
+                                                    let is_dark = !matches!(preset, "Daylight Cobalt" | "High Contrast Light");
+                                                    let is_hc = matches!(preset, "High Contrast" | "High Contrast Light");
+                                                    st.prefs.theme_preset = preset.to_string();
+                                                    st.prefs.theme_name = preset.to_string();
+                                                    st.prefs.dark_mode = is_dark;
+                                                    st.prefs.high_contrast = is_hc;
+                                                    st.prefs.active_theme_id = None;
+                                                    st.save_prefs();
+                                                    cx.notify();
+                                                });
+                                                cx.emit(WorkbenchActionEvent::PreferencesChanged);
+                                            }))
+                                    }))
+                                    .child(Button::new("wl-more-themes").label("All Themes...").with_size(ctrl_sz).ghost().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSettings { section: Some("themes".into()) }))))
                                     .child(div().w(px(1.)).h(px(18.)).bg(cx.theme().border))
                                     .children([
                                         KeymapPreset::Standard,
@@ -274,7 +270,7 @@ impl Render for WelcomePanel {
                                     })),
                             ),
                     ),
-            ))
+            )
     }
 }
 
@@ -468,31 +464,15 @@ impl Panel for TableBrowserPanel {
 
 impl Render for TableBrowserPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (focused, radius, ring_px, gap_px, gapped, density) = {
-            let st = self.store.read(cx);
-            (st.focused_pane == "center", st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode, st.prefs.density)
-        };
+        let density = self.store.read(cx).prefs.density;
         let ctrl_sz = control_size(density);
         let border = cx.theme().border;
-        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
         let muted = cx.theme().muted_foreground;
         let bar_bg = cx.theme().tab_bar;
 
-        div()
-            .size_full()
-            .when(gapped, |el| el.p(px(gap_px * 0.5)))
-            .bg(cx.theme().background)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.store.update(cx, |st, _| st.focused_pane = "center".into());
-                cx.notify();
-            }))
-            .child(
         v_flex()
             .size_full()
             .bg(cx.theme().secondary)
-            .rounded(px(radius))
-            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
-            .border_color(frame_border)
             .overflow_hidden()
             .child(
                 h_flex()
@@ -505,8 +485,8 @@ impl Render for TableBrowserPanel {
                     .items_center()
                     .flex_wrap()
                     .child(Icon::new(LucideIcon::Funnel).small().text_color(muted))
-                    .child(div().flex_1().min_w(px(240.)).child(Input::new(&self.where_input).with_size(ctrl_sz)))
-                    .child(div().w(px(210.)).min_w(px(160.)).child(Input::new(&self.order_input).with_size(ctrl_sz)))
+                    .child(div().flex_1().min_w(px(220.)).px_1p5().rounded_md().border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.where_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
+                    .child(div().w(px(200.)).min_w(px(140.)).px_1p5().rounded_md().border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.order_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
                     .child(
                         Button::new("tbl-apply")
                             .icon(LucideIcon::Play)
@@ -671,7 +651,7 @@ impl Render for TableBrowserPanel {
                 } else {
                     DataTable::new(&self.table_state).stripe(true).bordered(true).into_any_element()
                 }),
-            ))
+            )
     }
 }
 
@@ -792,38 +772,21 @@ impl Panel for SqlConsolePanel {
 
 impl Render for SqlConsolePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_name, focused, radius, ring_px, gap_px, gapped, density) = {
+        let (active_name, density) = {
             let st = self.store.read(cx);
             (
                 st.active_connection().map(|c| c.name.clone()).unwrap_or_else(|| "None".into()),
-                st.focused_pane == "center",
-                st.prefs.radius_px,
-                st.prefs.focus_ring_px,
-                st.prefs.dock_gap_px,
-                st.prefs.gapped_mode,
                 st.prefs.density,
             )
         };
+        let has_result = !self.table_state.read(cx).delegate().result.columns.is_empty();
         let ctrl_sz = control_size(density);
         let border = cx.theme().border;
-        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
         let muted = cx.theme().muted_foreground;
 
-        div()
-            .size_full()
-            .when(gapped, |el| el.p(px(gap_px * 0.5)))
-            .bg(cx.theme().background)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.store.update(cx, |st, _| st.focused_pane = "center".into());
-                cx.notify();
-            }))
-            .child(
         v_flex()
             .size_full()
             .bg(cx.theme().secondary)
-            .rounded(px(radius))
-            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
-            .border_color(frame_border)
             .overflow_hidden()
             .child(
                 h_flex()
@@ -893,14 +856,25 @@ impl Render for SqlConsolePanel {
                                 .child(div().size_full().child(Editor::new(&self.editor).size_full().bordered(false))),
                         )
                         .child(
-                            resizable_panel().child(div().size_full().border_t_1().border_color(border).child(if self.json_mode {
+                            resizable_panel().child(div().size_full().border_t_1().border_color(border).child(if !has_result && !self.json_mode {
+                                v_flex()
+                                    .size_full()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap_2()
+                                    .p_6()
+                                    .child(Icon::new(LucideIcon::Play).small().text_color(muted))
+                                    .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(cx.theme().foreground).child("No query results yet"))
+                                    .child(div().text_xs().text_color(muted).child("Click Run to execute the SQL above against the active connection."))
+                                    .into_any_element()
+                            } else if self.json_mode {
                                 Editor::new(&self.json_editor).size_full().readonly(true).bordered(false).into_any_element()
                             } else {
                                 DataTable::new(&self.table_state).stripe(true).bordered(true).into_any_element()
                             })),
                         ),
                 ),
-            ))
+            )
     }
 }
 
@@ -1006,40 +980,22 @@ impl Panel for ApiClientPanel {
 
 impl Render for ApiClientPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (has_driver, http_manifest, focused, radius, ring_px, gap_px, gapped, density) = {
+        let (has_driver, http_manifest, density) = {
             let st = self.store.read(cx);
             (
                 st.registry.is_enabled("driver-http-rest"),
                 st.find_catalog_manifest("driver-http-rest"),
-                st.focused_pane == "center",
-                st.prefs.radius_px,
-                st.prefs.focus_ring_px,
-                st.prefs.dock_gap_px,
-                st.prefs.gapped_mode,
                 st.prefs.density,
             )
         };
         let ctrl_sz = control_size(density);
         let border = cx.theme().border;
-        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
         let muted = cx.theme().muted_foreground;
         let warn = cx.theme().warning;
 
-        div()
-            .size_full()
-            .when(gapped, |el| el.p(px(gap_px * 0.5)))
-            .bg(cx.theme().background)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.store.update(cx, |st, _| st.focused_pane = "center".into());
-                cx.notify();
-            }))
-            .child(
         v_flex()
             .size_full()
             .bg(cx.theme().secondary)
-            .rounded(px(radius))
-            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
-            .border_color(frame_border)
             .overflow_hidden()
             .when(!has_driver, |el| {
                 el.child(
@@ -1097,7 +1053,7 @@ impl Render for ApiClientPanel {
                                 cx.notify();
                             })),
                     )
-                    .child(div().flex_1().min_w(px(220.)).child(Input::new(&self.url_input).with_size(ctrl_sz)))
+                    .child(div().flex_1().min_w(px(220.)).px_1p5().rounded_md().border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.url_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
                     .child(
                         Button::new("api-send")
                             .icon(LucideIcon::Play)
@@ -1118,7 +1074,7 @@ impl Render for ApiClientPanel {
                             resizable_panel().child(div().size_full().border_t_1().border_color(border).child(Editor::new(&self.response_editor).size_full().readonly(true).bordered(false))),
                         ),
                 ),
-            ))
+            )
     }
 }
 
@@ -1184,48 +1140,26 @@ impl Panel for InspectorPanel {
 
 impl Render for InspectorPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (focused, radius, ring_px, gap_px, gapped, is_empty) = {
-            let st = self.store.read(cx);
-            (
-                st.focused_pane == "right",
-                st.prefs.radius_px,
-                st.prefs.focus_ring_px,
-                st.prefs.dock_gap_px,
-                st.prefs.gapped_mode,
-                matches!(st.inspector, InspectorPayload::Message { .. }),
-            )
-        };
+        let is_empty = matches!(self.store.read(cx).inspector, InspectorPayload::Message { .. });
         let border = cx.theme().border;
-        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
         let muted = cx.theme().muted_foreground;
-        div()
-            .size_full()
-            .when(gapped, |el| el.p(px(gap_px * 0.5)))
-            .bg(cx.theme().background)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.store.update(cx, |st, _| st.focused_pane = "right".into());
-                cx.notify();
-            }))
-            .child(
+
         v_flex()
             .size_full()
             .bg(cx.theme().secondary)
-            .rounded(px(radius))
-            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
-            .border_color(frame_border)
             .overflow_hidden()
-            .child(
-                h_flex()
-                    .h(px(36.))
-                    .px_3()
-                    .bg(cx.theme().tab_bar)
-                    .border_b_1()
-                    .border_color(border)
-                    .items_center()
-                    .justify_between()
-                    .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().foreground).truncate().child(if is_empty { "INSPECTOR".to_string() } else { self.heading.clone() }))
-                    .when(!is_empty, |el| {
-                        el.child(
+            .when(!is_empty, |el| {
+                el.child(
+                    h_flex()
+                        .h(px(34.))
+                        .px_3()
+                        .bg(cx.theme().tab_bar)
+                        .border_b_1()
+                        .border_color(border)
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().foreground).truncate().child(self.heading.clone()))
+                        .child(
                             Button::new("ins-copy")
                                 .icon(LucideIcon::Copy)
                                 .tooltip("Copy inspected content")
@@ -1234,9 +1168,9 @@ impl Render for InspectorPanel {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     cx.write_to_clipboard(ClipboardItem::new_string(this.editor.read(cx).value().to_string()));
                                 })),
-                        )
-                    }),
-            )
+                        ),
+                )
+            })
             .child(if is_empty {
                 v_flex()
                     .flex_1()
@@ -1250,7 +1184,7 @@ impl Render for InspectorPanel {
                     .into_any_element()
             } else {
                 div().flex_1().min_h_0().size_full().child(Editor::new(&self.editor).size_full().readonly(true).bordered(false)).into_any_element()
-            }))
+            })
     }
 }
 
@@ -1301,27 +1235,10 @@ impl Panel for OutputPanel {
 
 impl Render for OutputPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (focused, radius, ring_px, gap_px, gapped) = {
-            let st = self.store.read(cx);
-            (st.focused_pane == "bottom", st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode)
-        };
         let border = cx.theme().border;
-        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
-        div()
-            .size_full()
-            .when(gapped, |el| el.p(px(gap_px * 0.5)))
-            .bg(cx.theme().background)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.store.update(cx, |st, _| st.focused_pane = "bottom".into());
-                cx.notify();
-            }))
-            .child(
         v_flex()
             .size_full()
             .bg(cx.theme().secondary)
-            .rounded(px(radius))
-            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
-            .border_color(frame_border)
             .overflow_hidden()
             .child(
                 h_flex()
@@ -1354,7 +1271,7 @@ impl Render for OutputPanel {
                             })),
                     ),
             )
-            .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.editor).size_full().readonly(true).bordered(false))))
+            .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.editor).size_full().readonly(true).bordered(false)))
     }
 }
 
@@ -1401,27 +1318,10 @@ impl Panel for ProblemsPanel {
 
 impl Render for ProblemsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (focused, radius, ring_px, gap_px, gapped) = {
-            let st = self.store.read(cx);
-            (st.focused_pane == "bottom", st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode)
-        };
         let border = cx.theme().border;
-        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
-        div()
-            .size_full()
-            .when(gapped, |el| el.p(px(gap_px * 0.5)))
-            .bg(cx.theme().background)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.store.update(cx, |st, _| st.focused_pane = "bottom".into());
-                cx.notify();
-            }))
-            .child(
         v_flex()
             .size_full()
             .bg(cx.theme().secondary)
-            .rounded(px(radius))
-            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
-            .border_color(frame_border)
             .overflow_hidden()
             .child(
                 h_flex()
@@ -1443,7 +1343,7 @@ impl Render for ProblemsPanel {
                             })),
                     ),
             )
-            .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.editor).size_full().readonly(true).bordered(false))))
+            .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.editor).size_full().readonly(true).bordered(false)))
     }
 }
 
@@ -1453,7 +1353,7 @@ impl Render for ProblemsPanel {
 
 pub struct McpPanel {
     focus_handle: FocusHandle,
-    store: Entity<WorkbenchStore>,
+    _store: Entity<WorkbenchStore>,
     focus_slot: &'static str,
     editor: Entity<EditorState>,
 }
@@ -1475,7 +1375,7 @@ impl McpPanel {
                 .line_number(true)
                 .default_value(doc)
         });
-        Self { focus_handle: cx.focus_handle(), store, focus_slot, editor }
+        Self { focus_handle: cx.focus_handle(), _store: store, focus_slot, editor }
     }
 }
 
@@ -1497,28 +1397,11 @@ impl Panel for McpPanel {
 
 impl Render for McpPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let slot = self.focus_slot;
-        let (focused, radius, ring_px, gap_px, gapped) = {
-            let st = self.store.read(cx);
-            (st.focused_pane == slot, st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode)
-        };
+        let _ = self.focus_slot;
         let border = cx.theme().border;
-        let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
-        div()
-            .size_full()
-            .when(gapped, |el| el.p(px(gap_px * 0.5)))
-            .bg(cx.theme().background)
-            .on_mouse_down(MouseButton::Left, cx.listener(move |this, _, _, cx| {
-                this.store.update(cx, |st, _| st.focused_pane = slot.into());
-                cx.notify();
-            }))
-            .child(
         v_flex()
             .size_full()
             .bg(cx.theme().secondary)
-            .rounded(px(radius))
-            .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
-            .border_color(frame_border)
             .overflow_hidden()
             .child(
                 h_flex()
@@ -1541,6 +1424,6 @@ impl Render for McpPanel {
                             })),
                     ),
             )
-            .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.editor).size_full().readonly(true).bordered(false))))
+            .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.editor).size_full().readonly(true).bordered(false)))
     }
 }

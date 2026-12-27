@@ -2,6 +2,7 @@
 //! live focus rings, hierarchical DB session controls, integrated terminal, and dynamic plugins.
 
 mod detail_panels;
+mod dock_skin;
 mod icons;
 mod panels;
 mod sidebar;
@@ -14,16 +15,16 @@ use andclient_core::{
     process_rss_mb,
 };
 use detail_panels::{ExtensionWorkbenchPanel, PackageDetailPanel, SettingsPanel};
+use dock_skin::WorkbenchDockSkin;
 use gpui_kit::assets::{AllAssets, IconName as LucideIcon};
 use gpui_kit::base::dock::PanelId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
-    ClosePanel, DockArea, DockLayout, DockPlacement, DockSkin, PanelStyle, ToggleZoom, panel_handle,
+    ClosePanel, DockArea, DockLayout, DockPlacement, DockSkin, ToggleZoom, panel_handle,
 };
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::status_bar::StatusBar;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tab::TabVariant;
 use gpui_kit::component::{ActiveTheme as _, Icon, Root, Sizable as _, Theme, ThemeMode, TitleBar, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -34,11 +35,10 @@ use panels::{
 };
 use sidebar::PrimarySideBarPanel;
 use state::{
-    DependencyDenial, InstallOutcome, WorkbenchStore, apply_workbench_theme, control_size,
-    parse_hex_color, sync_theme_tokens,
+    DependencyDenial, InstallOutcome, WorkbenchStore, apply_named_theme, builtin_themes,
+    control_size, parse_hex_color, sync_theme_tokens,
 };
 use std::collections::BTreeMap;
-use std::rc::Rc;
 use terminal::TerminalPanel;
 
 actions!(
@@ -62,7 +62,6 @@ actions!(
 struct WorkbenchShell {
     store: Entity<WorkbenchStore>,
     dock_area: Entity<DockArea>,
-    skin: Rc<DockSkin>,
     sidebar_panel: Entity<PrimarySideBarPanel>,
     inspector_panel: Entity<InspectorPanel>,
     output_panel: Entity<OutputPanel>,
@@ -103,22 +102,21 @@ struct WorkbenchShell {
 impl WorkbenchShell {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = cx.new(|_| WorkbenchStore::load());
-        let (initial_dark, initial_hc, initial_radius, volcano, gapped, initial_palette) = {
+        let (initial_dark, initial_preset, initial_radius, initial_palette) = {
             let st = store.read(cx);
-            (st.prefs.dark_mode, st.prefs.high_contrast, st.prefs.radius_px, st.prefs.volcano_tabs, st.prefs.gapped_mode, st.active_theme_palette())
+            (st.prefs.dark_mode, st.prefs.theme_preset.clone(), st.prefs.radius_px, st.active_theme_palette())
         };
         Theme::change(if initial_dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
-        apply_workbench_theme(initial_dark, initial_hc, initial_radius, cx);
+        apply_named_theme(&initial_preset, initial_radius, cx);
         if let Some(pal) = initial_palette {
             Self::apply_palette_tokens(&pal, cx);
         }
 
-        let (dock_area, skin) = DockSkin::dock_area("andclient-workbench-v4", Some(4), window, cx);
-        skin.set_tab_variant(if volcano { TabVariant::Folder } else { TabVariant::Tab }, cx);
-        // Auto shows clean headers for single-panel sidebars/submenus and tabs only when multiple panels share a group.
-        skin.set_panel_style(PanelStyle::Auto, cx);
-        skin.set_close_button_visible(true, cx);
-        skin.set_split_divider_line_visible(!gapped, cx);
+        let dock_area = cx.new(|cx| {
+            let inner = DockSkin::new(cx);
+            DockArea::new("andclient-workbench-v6", Some(6), window, cx)
+                .with_renderer(WorkbenchDockSkin::new(inner, store.clone()))
+        });
 
         let sidebar_panel = cx.new(|cx| PrimarySideBarPanel::new(store.clone(), window, cx));
         let inspector_panel = cx.new(|cx| InspectorPanel::new(store.clone(), window, cx));
@@ -196,6 +194,7 @@ impl WorkbenchShell {
         subs.push(cx.subscribe_in(&palette_input, window, |this, s, ev: &InputEvent, _, cx| {
             if matches!(ev, InputEvent::Change) {
                 this.palette_query = s.read(cx).value().to_string();
+                this.palette_selected_ix = 0;
                 cx.notify();
             }
         }));
@@ -234,7 +233,6 @@ impl WorkbenchShell {
         Self {
             store,
             dock_area,
-            skin,
             sidebar_panel,
             inspector_panel,
             output_panel,
@@ -275,7 +273,12 @@ impl WorkbenchShell {
         if let Some(c) = parse_hex_color(&pal.background) { colors.background = c; colors.title_bar = c; colors.status_bar = c; colors.tab_bar = c; }
         if let Some(c) = parse_hex_color(&pal.surface) { colors.secondary = c; colors.popover = c; colors.tab_active = c; colors.table = c; }
         if let Some(c) = parse_hex_color(&pal.sidebar) { colors.sidebar = c; }
-        if let Some(c) = parse_hex_color(&pal.border) { colors.border = c; colors.title_bar_border = c; colors.status_bar_border = c; }
+        let transparent: Hsla = rgba(0x00000000).into();
+        if let Some(c) = parse_hex_color(&pal.border) {
+            colors.border = c;
+            colors.title_bar_border = transparent;
+            colors.status_bar_border = transparent;
+        }
         if let Some(c) = parse_hex_color(&pal.primary) {
             colors.primary = c; colors.button_primary = c; colors.ring = c;
             colors.list_active = c.opacity(0.22); colors.table_active = c.opacity(0.28);
@@ -291,17 +294,15 @@ impl WorkbenchShell {
     }
 
     fn sync_visual_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (dark, hc, radius, volcano, gapped, pal) = {
+        let (dark, preset, radius, pal) = {
             let st = self.store.read(cx);
-            (st.prefs.dark_mode, st.prefs.high_contrast, st.prefs.radius_px, st.prefs.volcano_tabs, st.prefs.gapped_mode, st.active_theme_palette())
+            (st.prefs.dark_mode, st.prefs.theme_preset.clone(), st.prefs.radius_px, st.active_theme_palette())
         };
         Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
-        apply_workbench_theme(dark, hc, radius, cx);
+        apply_named_theme(&preset, radius, cx);
         if let Some(p) = pal {
             Self::apply_palette_tokens(&p, cx);
         }
-        self.skin.set_tab_variant(if volcano { TabVariant::Folder } else { TabVariant::Tab }, cx);
-        self.skin.set_split_divider_line_visible(!gapped, cx);
         cx.refresh_windows();
     }
 
@@ -669,7 +670,7 @@ impl WorkbenchShell {
     fn open_settings_tab(&mut self, section: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popovers();
         if section.is_none() && self.focus_existing_center_tab("settings", window, cx) { return; }
-        let panel = cx.new(|cx| SettingsPanel::new(self.store.clone(), section, cx));
+        let panel = cx.new(|cx| SettingsPanel::new(self.store.clone(), section, window, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
         let handle = panel_handle(panel);
         let pid = handle.panel_id(cx);
@@ -687,15 +688,34 @@ impl WorkbenchShell {
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popovers();
         self.store.update(cx, |st, _| {
-            // Cycle: Dark Cobalt -> High Contrast -> Light -> Dark Cobalt
-            match (st.prefs.dark_mode, st.prefs.high_contrast) {
-                (true, false) => { st.prefs.dark_mode = true; st.prefs.high_contrast = true; st.prefs.theme_name = "High Contrast".into(); }
-                (true, true) => { st.prefs.dark_mode = false; st.prefs.high_contrast = false; st.prefs.theme_name = "Daylight Cobalt".into(); }
-                _ => { st.prefs.dark_mode = true; st.prefs.high_contrast = false; st.prefs.theme_name = "Volcano Cobalt".into(); }
-            }
+            let next = match st.prefs.theme_preset.as_str() {
+                "Volcano Cobalt" => ("High Contrast", true, true),
+                "High Contrast" => ("Daylight Cobalt", false, false),
+                "Daylight Cobalt" => ("High Contrast Light", false, true),
+                _ => ("Volcano Cobalt", true, false),
+            };
+            st.prefs.theme_preset = next.0.into();
+            st.prefs.theme_name = next.0.into();
+            st.prefs.dark_mode = next.1;
+            st.prefs.high_contrast = next.2;
             st.prefs.active_theme_id = None;
             st.save_prefs();
         });
+        self.sync_visual_prefs(window, cx);
+    }
+
+    fn apply_builtin_theme(&mut self, preset: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let spec = builtin_themes().iter().find(|t| t.name == preset);
+        let (dark, hc) = spec.map(|s| (s.dark, s.high_contrast)).unwrap_or((true, false));
+        self.store.update(cx, |st, _| {
+            st.prefs.theme_preset = preset.to_string();
+            st.prefs.theme_name = preset.to_string();
+            st.prefs.dark_mode = dark;
+            st.prefs.high_contrast = hc;
+            st.prefs.active_theme_id = None;
+            st.save_prefs();
+        });
+        self.toast_msg = format!("Theme: {preset}");
         self.sync_visual_prefs(window, cx);
     }
 
@@ -737,8 +757,8 @@ impl WorkbenchShell {
         let ring_px = prefs.focus_ring_px;
         let border_w = px(if focused_left && ring_px > 0.0 { ring_px } else { 1.0 });
         let border_col = if focused_left && ring_px > 0.0 { cx.theme().ring } else { cx.theme().border };
-        let divider_col = cx.theme().border;
         let bg = cx.theme().sidebar;
+        let divider_col = cx.theme().border;
         let active_box_col = if prefs.high_contrast && prefs.dark_mode {
             Hsla::from(rgba(0xf59e0bff)) // crisp amber active icon frame
         } else {
@@ -774,12 +794,13 @@ impl WorkbenchShell {
                     .h_full()
                     .bg(bg)
                     .when(left_open, |el| {
-                        el.when(gapped, |e| e.rounded_l(px(radius)))
+                        el.relative()
+                            .when(gapped, |e| e.rounded_l(px(radius)))
                             .border_t(border_w)
                             .border_l(border_w)
                             .border_b(border_w)
-                            .border_r_1()
                             .border_color(border_col)
+                            .child(div().absolute().top_0().bottom_0().right_0().w(px(1.)).bg(divider_col))
                     })
                     .when(!left_open, |el| {
                         el.when(gapped, |e| e.rounded(px(radius)))
@@ -944,10 +965,32 @@ impl WorkbenchShell {
                         .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().muted_foreground).child("PANEL GAPS, ROUNDING & VOLCANO TABS"))
                         .child(Switch::new("cu-gap-on").checked(prefs.gapped_mode).label("Outer panel gaps").on_click(cx.listener(|this, c, window, cx| { this.store.update(cx, |st, _| { st.prefs.gapped_mode = *c; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
                         .child(Switch::new("cu-volc").checked(prefs.volcano_tabs).label("Curved volcano active tabs").on_click(cx.listener(|this, c, window, cx| { this.store.update(cx, |st, _| { st.prefs.volcano_tabs = *c; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
-                        .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Theme:"))
-                            .child(Button::new("cut-dark").label("Dark").small().when(prefs.dark_mode && !prefs.high_contrast && prefs.active_theme_id.is_none(), |b| b.primary()).on_click(cx.listener(|this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.dark_mode = true; st.prefs.high_contrast = false; st.prefs.active_theme_id = None; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
-                            .child(Button::new("cut-hc").label("High Contrast").small().when(prefs.dark_mode && prefs.high_contrast && prefs.active_theme_id.is_none(), |b| b.primary()).on_click(cx.listener(|this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.dark_mode = true; st.prefs.high_contrast = true; st.prefs.active_theme_id = None; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
-                            .child(Button::new("cut-light").label("Light").small().when(!prefs.dark_mode && prefs.active_theme_id.is_none(), |b| b.primary()).on_click(cx.listener(|this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.dark_mode = false; st.prefs.high_contrast = false; st.prefs.active_theme_id = None; st.save_prefs(); }); this.sync_visual_prefs(window, cx); }))))
+                        .child(v_flex().gap_1().w_full()
+                            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Color Theme (10 built-in):"))
+                            .child(h_flex().gap_1().flex_wrap().children(builtin_themes().iter().map(|spec| {
+                                let name = spec.name;
+                                let active = prefs.active_theme_id.is_none() && prefs.theme_preset.eq_ignore_ascii_case(name);
+                                let short = match name {
+                                    "Volcano Cobalt" => "Cobalt",
+                                    "High Contrast" => "HC Dark",
+                                    "High Contrast Light" => "HC Light",
+                                    "Daylight Cobalt" => "Daylight",
+                                    "Obsidian Violet" => "Violet",
+                                    "Nordic Frost" => "Nordic",
+                                    "Forest Slate" => "Forest",
+                                    "Solarized Amber" => "Solarized",
+                                    "Rose Quartz" => "Rose",
+                                    "Midnight Graphite" => "Graphite",
+                                    other => other,
+                                };
+                                Button::new(SharedString::from(format!("cut-{name}")))
+                                    .label(short)
+                                    .xsmall()
+                                    .when(active, |b| b.primary())
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.apply_builtin_theme(name, window, cx);
+                                    }))
+                            }))))
                         .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Panel Gap:"))
                             .children([0.0f32, 2.0, 4.0, 6.0, 8.0].into_iter().map(|g| Button::new(SharedString::from(format!("cug-{g}"))).label(format!("{g:.0}")).small().when((prefs.dock_gap_px - g).abs() < 0.1, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.dock_gap_px = g; st.prefs.gapped_mode = g > 0.0; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))
                         .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Rounding (panels + tabs):"))
@@ -966,11 +1009,22 @@ impl WorkbenchShell {
             ("core-ext".into(), "Extensions: Browse & Install Packages".into(), "⌘⇧X".into(), LucideIcon::Blocks, "sidebar".into(), "extensions".into(), String::new()),
             ("core-cust".into(), "View: Customize Layout, Gaps & Volcano Tabs".into(), String::new(), LucideIcon::SlidersHorizontal, "customize".into(), String::new(), String::new()),
             ("core-settings".into(), "Preferences: Open Settings".into(), "⌘,".into(), LucideIcon::Settings, "open-settings".into(), String::new(), String::new()),
-            ("core-theme".into(), "Appearance: Toggle Dark / Light Mode".into(), String::new(), LucideIcon::Moon, "toggle-theme".into(), String::new(), String::new()),
+            ("core-theme".into(), "Appearance: Cycle Dark / High Contrast / Light Theme".into(), "⌘⇧L".into(), LucideIcon::Moon, "toggle-theme".into(), String::new(), String::new()),
             ("core-left".into(), "View: Toggle Primary Side Bar".into(), "⌘B".into(), LucideIcon::PanelLeft, "dock-left".into(), String::new(), String::new()),
             ("core-bottom".into(), "View: Toggle Bottom Panel".into(), "⌘J".into(), LucideIcon::PanelBottom, "dock-bottom".into(), String::new(), String::new()),
             ("core-right".into(), "View: Toggle Secondary Inspector".into(), "⌘⇧B".into(), LucideIcon::PanelRight, "dock-right".into(), String::new(), String::new()),
         ];
+        for spec in builtin_themes() {
+            entries.push((
+                format!("theme-{}", spec.name),
+                format!("Color Theme: {}", spec.name),
+                String::new(),
+                LucideIcon::Palette,
+                "apply-builtin-theme".into(),
+                spec.name.to_string(),
+                String::new(),
+            ));
+        }
         for c in self.store.read(cx).registry.contributed_commands() {
             entries.push((
                 c.command.id,
@@ -1011,6 +1065,7 @@ impl WorkbenchShell {
                             "sidebar" => this.open_sidebar_container(target, window, cx),
                             "customize" => { this.customize_open = true; }
                             "toggle-theme" => this.toggle_theme(window, cx),
+                            "apply-builtin-theme" => this.apply_builtin_theme(&target, window, cx),
                             "dock-left" => this.toggle_dock(DockPlacement::Left, window, cx),
                             "dock-bottom" => this.toggle_dock(DockPlacement::Bottom, window, cx),
                             "dock-right" => this.toggle_dock(DockPlacement::Right, window, cx),
@@ -1023,11 +1078,25 @@ impl WorkbenchShell {
             }))
             .child(
                 v_flex()
-                    .w(px(620.)).max_h(px(480.)).bg(cx.theme().popover).border_1().border_color(cx.theme().ring).rounded_lg().shadow_lg().overflow_hidden()
+                    .w(px(620.)).max_h(px(480.)).bg(cx.theme().popover).border_1().border_color(cx.theme().border).rounded_lg().shadow_lg().overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(div().p_2p5().border_b_1().border_color(cx.theme().border).child(Input::new(&self.palette_input)))
                     .child(
-                        v_flex().p_1p5().gap_0p5().children(hits.into_iter().enumerate().map(|(ix, (id, label, sc, icon, handler, target, owner))| {
+                        div().p_2().border_b_1().border_color(cx.theme().border).child(
+                            h_flex()
+                                .h(px(36.))
+                                .px_2p5()
+                                .gap_2()
+                                .rounded_md()
+                                .bg(cx.theme().background)
+                                .border_1()
+                                .border_color(cx.theme().input)
+                                .items_center()
+                                .child(Icon::new(LucideIcon::Search).small().text_color(cx.theme().muted_foreground))
+                                .child(div().flex_1().min_w_0().child(Input::new(&self.palette_input).appearance(false).focus_bordered(false).small())),
+                        ),
+                    )
+                    .child(
+                        v_flex().id("pal-scroll").overflow_y_scroll().max_h(px(410.)).p_1p5().gap_0p5().children(hits.into_iter().enumerate().map(|(ix, (id, label, sc, icon, handler, target, owner))| {
                             let is_sel = ix == sel_ix;
                             h_flex()
                                 .id(SharedString::from(format!("pal-{id}")))
@@ -1040,6 +1109,7 @@ impl WorkbenchShell {
                                         "sidebar" => this.open_sidebar_container(target.clone(), window, cx),
                                         "customize" => { this.customize_open = true; }
                                         "toggle-theme" => this.toggle_theme(window, cx),
+                                        "apply-builtin-theme" => this.apply_builtin_theme(&target, window, cx),
                                         "dock-left" => this.toggle_dock(DockPlacement::Left, window, cx),
                                         "dock-bottom" => this.toggle_dock(DockPlacement::Bottom, window, cx),
                                         "dock-right" => this.toggle_dock(DockPlacement::Right, window, cx),
@@ -1131,17 +1201,17 @@ impl WorkbenchShell {
                                 }))
                         }))
                         .child(Button::new("cm-get-more").icon(LucideIcon::Download).label("Get Drivers").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| { this.conn_modal_open = false; this.open_sidebar_container("extensions".into(), window, cx); }))))
-                    .child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Display Name")).child(Input::new(&self.conn_name_in).with_size(ctrl_sz)))
-                    .when(is_sqlite, |el| el.child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("SQLite File Path")).child(Input::new(&self.conn_file_in).with_size(ctrl_sz))))
-                    .when(is_url, |el| el.child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Endpoint URL")).child(Input::new(&self.conn_url_in).with_size(ctrl_sz))))
+                    .child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Display Name")).child(Input::new(&self.conn_name_in).focus_bordered(false).with_size(ctrl_sz)))
+                    .when(is_sqlite, |el| el.child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("SQLite File Path")).child(Input::new(&self.conn_file_in).focus_bordered(false).with_size(ctrl_sz))))
+                    .when(is_url, |el| el.child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Endpoint URL")).child(Input::new(&self.conn_url_in).focus_bordered(false).with_size(ctrl_sz))))
                     .when(!is_sqlite && !is_url, |el| {
                         el.child(h_flex().gap_2p5()
-                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Host")).child(Input::new(&self.conn_host_in).with_size(ctrl_sz)))
-                            .child(v_flex().w(px(120.)).gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Port")).child(Input::new(&self.conn_port_in).with_size(ctrl_sz))))
+                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Host")).child(Input::new(&self.conn_host_in).focus_bordered(false).with_size(ctrl_sz)))
+                            .child(v_flex().w(px(120.)).gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Port")).child(Input::new(&self.conn_port_in).focus_bordered(false).with_size(ctrl_sz))))
                         .child(h_flex().gap_2p5()
-                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Database")).child(Input::new(&self.conn_db_in).with_size(ctrl_sz)))
-                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Username")).child(Input::new(&self.conn_user_in).with_size(ctrl_sz))))
-                        .child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Password")).child(Input::new(&self.conn_pass_in).with_size(ctrl_sz)))
+                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Database")).child(Input::new(&self.conn_db_in).focus_bordered(false).with_size(ctrl_sz)))
+                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Username")).child(Input::new(&self.conn_user_in).focus_bordered(false).with_size(ctrl_sz))))
+                        .child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Password")).child(Input::new(&self.conn_pass_in).focus_bordered(false).with_size(ctrl_sz)))
                     })
                     .child(h_flex().gap_4()
                         .child(Switch::new("cm-tls").checked(self.conn_tls).label("TLS").on_click(cx.listener(|this, c, _, cx| { this.conn_tls = *c; cx.notify(); })))

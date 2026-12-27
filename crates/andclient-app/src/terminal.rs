@@ -175,106 +175,83 @@ impl Panel for TerminalPanel {
 
 impl Render for TerminalPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (focused, radius, ring_px, gap_px, gapped, density) = {
-            let st = self.store.read(cx);
-            (
-                st.focused_pane == "bottom",
-                st.prefs.radius_px,
-                st.prefs.focus_ring_px,
-                st.prefs.dock_gap_px,
-                st.prefs.gapped_mode,
-                st.prefs.density,
-            )
-        };
+        let density = self.store.read(cx).prefs.density;
         let ctrl_sz = control_size(density);
-        let border = if focused && ring_px > 0.0 { cx.theme().ring } else { cx.theme().border };
         let ok = cx.theme().success;
         let danger = cx.theme().danger;
         let exit_color = if self.last_exit == Some(0) { ok } else { danger };
         let cwd_str = self.cwd.file_name().and_then(|n| n.to_str()).unwrap_or("~").to_string();
 
-        div()
+        // Outer rounded frame is drawn by WorkbenchTabGroupSkin wrapping tab strip + body together.
+        v_flex()
             .size_full()
-            .when(gapped, |el| el.p(px(gap_px * 0.5)))
-            .bg(cx.theme().background)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.store.update(cx, |st, _| st.focused_pane = "bottom".to_string());
-                cx.notify();
-            }))
+            .bg(cx.theme().secondary)
+            .overflow_hidden()
             .child(
-                v_flex()
-                    .size_full()
+                h_flex()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
                     .bg(cx.theme().secondary)
-                    .rounded(px(radius))
-                    .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
-                    .border_color(border)
-                    .overflow_hidden()
+                    .border_b_1()
+                    .border_color(cx.theme().border.opacity(0.6))
+                    .items_center()
+                    .justify_between()
                     .child(
                         h_flex()
-                            .px_2()
-                            .py_1()
                             .gap_2()
-                            .bg(cx.theme().tab_bar)
-                            .border_b_1()
-                            .border_color(cx.theme().border)
                             .items_center()
-                            .justify_between()
-                            .child(
-                                h_flex()
-                                    .gap_2()
-                                    .items_center()
-                                    .child(Icon::new(LucideIcon::SquareTerminal).xsmall().text_color(Hsla::from(rgba(0xfbbf24ff))))
-                                    .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().foreground).child(format!("{cwd_str} — host shell")))
-                                    .when_some(self.last_exit, |el, code| {
-                                        el.child(
-                                            div()
-                                                .px_1p5().py_0p5().rounded_sm()
-                                                .bg(exit_color.opacity(0.18))
-                                                .text_xs().text_color(exit_color)
-                                                .child(match self.last_ms {
-                                                    Some(ms) => format!("exit {code} · {ms}ms"),
-                                                    None => format!("exit {code}"),
-                                                }),
-                                        )
-                                    }),
-                            )
-                            .child(
-                                h_flex()
-                                    .gap_1()
-                                    .child(Button::new("trm-pwd").label("pwd").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| {
-                                        this.cmd_input.update(cx, |i, cx| i.set_value("pwd", window, cx));
-                                        this.run_current_command(window, cx);
-                                    })))
-                                    .child(Button::new("trm-copy").icon(LucideIcon::Copy).tooltip("Copy terminal output").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(this.transcript.clone()));
-                                    })))
-                                    .child(Button::new("trm-clear").icon(LucideIcon::Trash).tooltip("Clear terminal").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| {
-                                        this.transcript.clear();
-                                        this.output_editor.update(cx, |ed, cx| ed.set_value("", window, cx));
-                                        cx.notify();
-                                    }))),
-                            ),
+                            .child(Icon::new(LucideIcon::SquareTerminal).small().text_color(Hsla::from(rgba(0xfbbf24ff))))
+                            .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(cx.theme().foreground).child(format!("{cwd_str} — host shell")))
+                            .when_some(self.last_exit, |el, code| {
+                                el.child(
+                                    div()
+                                        .px_1p5().py_0p5().rounded_sm()
+                                        .bg(exit_color.opacity(0.18))
+                                        .text_xs().text_color(exit_color)
+                                        .child(match self.last_ms {
+                                            Some(ms) => format!("exit {code} · {ms}ms"),
+                                            None => format!("exit {code}"),
+                                        }),
+                                )
+                            }),
                     )
-                    .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.output_editor).size_full().readonly(true).bordered(false)))
                     .child(
                         h_flex()
-                            .px_3()
-                            .py_2()
-                            .gap_2()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().tab_bar)
-                            .items_center()
-                            .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(Hsla::from(rgba(0x4ade80ff))).child("$"))
-                            .child(div().flex_1().min_w(px(180.)).child(Input::new(&self.cmd_input).with_size(ctrl_sz)))
-                            .child(
-                                Button::new("trm-run")
-                                    .icon(LucideIcon::Play)
-                                    .label("Run")
-                                    .primary()
-                                    .with_size(ctrl_sz)
-                                    .on_click(cx.listener(|this, _, window, cx| this.run_current_command(window, cx))),
-                            ),
+                            .gap_1()
+                            .child(Button::new("trm-pwd").label("pwd").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| {
+                                this.cmd_input.update(cx, |i, cx| i.set_value("pwd", window, cx));
+                                this.run_current_command(window, cx);
+                            })))
+                            .child(Button::new("trm-copy").icon(LucideIcon::Copy).tooltip("Copy terminal output").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(this.transcript.clone()));
+                            })))
+                            .child(Button::new("trm-clear").icon(LucideIcon::Trash).tooltip("Clear terminal").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| {
+                                this.transcript.clear();
+                                this.output_editor.update(cx, |ed, cx| ed.set_value("", window, cx));
+                                cx.notify();
+                            }))),
+                    ),
+            )
+            .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.output_editor).size_full().readonly(true).bordered(false)))
+            .child(
+                h_flex()
+                    .px_3()
+                    .py_2()
+                    .gap_2()
+                    .border_t_1()
+                    .border_color(cx.theme().border.opacity(0.6))
+                    .bg(cx.theme().secondary)
+                    .items_center()
+                    .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(Hsla::from(rgba(0x4ade80ff))).child("$"))
+                    .child(div().flex_1().min_w(px(180.)).child(Input::new(&self.cmd_input).with_size(ctrl_sz).focus_bordered(false)))
+                    .child(
+                        Button::new("trm-run")
+                            .icon(LucideIcon::Play)
+                            .label("Run")
+                            .primary()
+                            .with_size(ctrl_sz)
+                            .on_click(cx.listener(|this, _, window, cx| this.run_current_command(window, cx))),
                     ),
             )
     }

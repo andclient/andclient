@@ -186,7 +186,7 @@ impl PrimarySideBarPanel {
 
     fn render_search(&self, cx: &mut Context<Self>) -> AnyElement {
         let q = self.search_query.trim().to_ascii_lowercase();
-        let (commands, tables, catalog) = {
+        let (commands, tables, catalog, density) = {
             let st = self.store.read(cx);
             let mut tbls = Vec::new();
             for c in &st.connections {
@@ -196,8 +196,9 @@ impl PrimarySideBarPanel {
                     }
                 }
             }
-            (st.registry.contributed_commands(), tbls, st.marketplace_catalog.clone())
+            (st.registry.contributed_commands(), tbls, st.marketplace_catalog.clone(), st.prefs.density)
         };
+        let ctrl_sz = control_size(density);
         let muted = cx.theme().muted_foreground;
         let fg = cx.theme().foreground;
         let hover_bg = cx.theme().list_active;
@@ -221,7 +222,17 @@ impl PrimarySideBarPanel {
         v_flex()
             .flex_1()
             .min_h_0()
-            .child(div().p_2().child(Input::new(&self.search_input).xsmall()))
+            .child(
+                div().p_2().child(
+                    div()
+                        .px_1p5()
+                        .rounded_md()
+                        .bg(cx.theme().background)
+                        .border_1()
+                        .border_color(cx.theme().input)
+                        .child(Input::new(&self.search_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)),
+                ),
+            )
             .child(
                 v_flex()
                     .flex_1()
@@ -428,7 +439,7 @@ impl PrimarySideBarPanel {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(div().flex_1().min_w(px(140.)).child(Input::new(&self.ext_search_input).with_size(ctrl_sz)))
+                            .child(div().flex_1().min_w(px(140.)).child(Input::new(&self.ext_search_input).with_size(ctrl_sz).focus_bordered(false)))
                             .child(
                                 Button::new("ext-refresh")
                                     .icon(LucideIcon::RefreshCw)
@@ -610,7 +621,7 @@ impl PrimarySideBarPanel {
                     _ => {}
                 }
             }))
-            .child(div().p_2().border_b_1().border_color(border).child(Input::new(&self.db_filter_input).with_size(ctrl_sz)))
+            .child(div().p_2().border_b_1().border_color(border).child(Input::new(&self.db_filter_input).with_size(ctrl_sz).focus_bordered(false)))
             .child(
                 v_flex()
                     .flex_1()
@@ -1117,66 +1128,31 @@ impl Panel for PrimarySideBarPanel {
 
 impl Render for PrimarySideBarPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (focused, radius, ring_px, gap_px, gapped, show_act) = {
-            let st = self.store.read(cx);
-            (
-                st.focused_pane == "left",
-                st.prefs.radius_px,
-                st.prefs.focus_ring_px,
-                st.prefs.dock_gap_px,
-                st.prefs.gapped_mode,
-                st.prefs.show_activity_bar,
-            )
-        };
         let (hdr_icon, hdr_label) = self.header_title(cx);
-        let border_w = px(if focused && ring_px > 0.0 { ring_px } else { 1.0 });
-        let border = if focused && ring_px > 0.0 { cx.theme().ring } else { cx.theme().border };
         let content = match self.active_container.as_str() {
             "explorer" => self.render_explorer(cx),
             "search" => self.render_search(cx),
             "extensions" => self.render_extensions(cx),
             other => self.render_contributed_container(other, cx),
         };
-        div()
+        // Outer rounded frame & focus ring are drawn by WorkbenchTabGroupSkin::frame()
+        // so the panel header and body share ONE unified outer border.
+        v_flex()
             .size_full()
-            .when(gapped, |el| el.py(px(gap_px * 0.5)).pr(px(gap_px * 0.5)).when(!show_act, |e| e.pl(px(gap_px * 0.5))))
-            .bg(cx.theme().background)
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.store.update(cx, |st, _| st.focused_pane = "left".to_string());
-                cx.notify();
-            }))
+            .bg(cx.theme().sidebar)
+            .overflow_hidden()
             .child(
-                v_flex()
-                    .size_full()
-                    .bg(cx.theme().sidebar)
-                    // When Activity Bar is visible, fuse seamlessly on the left edge (single shared divider)
-                    // so Activity Bar + Side Bar form one unified rounded panel.
-                    .when(show_act, |el| {
-                        el.when(gapped, |e| e.rounded_r(px(radius)))
-                            .border_t(border_w)
-                            .border_r(border_w)
-                            .border_b(border_w)
-                            .border_color(border)
-                    })
-                    .when(!show_act, |el| {
-                        el.when(gapped, |e| e.rounded(px(radius)))
-                            .border(border_w)
-                            .border_color(border)
-                    })
-                    .overflow_hidden()
-                    .child(
-                        h_flex()
-                            .h(px(36.))
-                            .px_3()
-                            .gap_2()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(cx.theme().border)
-                            .bg(cx.theme().tab_bar)
-                            .child(Icon::new(hdr_icon).small().text_color(cx.theme().muted_foreground))
-                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().foreground).child(hdr_label)),
-                    )
-                    .child(content),
+                h_flex()
+                    .h(px(38.))
+                    .px_3()
+                    .gap_2()
+                    .items_center()
+                    .border_b_1()
+                    .border_color(cx.theme().border)
+                    .bg(cx.theme().tab_bar)
+                    .child(Icon::new(hdr_icon).small().text_color(cx.theme().muted_foreground))
+                    .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().foreground).child(hdr_label)),
             )
+            .child(content)
     }
 }

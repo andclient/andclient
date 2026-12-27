@@ -485,6 +485,8 @@ pub struct UiPreferences {
     pub dark_mode: bool,
     #[serde(default)]
     pub high_contrast: bool,
+    #[serde(default = "default_theme_preset")]
+    pub theme_preset: String,
     pub theme_name: String,
     #[serde(default)]
     pub active_theme_id: Option<String>,
@@ -520,6 +522,7 @@ pub struct UiPreferences {
 }
 
 fn default_true() -> bool { true }
+fn default_theme_preset() -> String { "Volcano Cobalt".to_string() }
 fn default_dock_gap() -> f32 { 4.0 }
 fn default_nested_gap() -> f32 { 0.0 }
 fn default_focus_ring() -> f32 { 1.5 }
@@ -531,6 +534,7 @@ impl Default for UiPreferences {
             onboarding_done: false,
             dark_mode: true,
             high_contrast: false,
+            theme_preset: "Volcano Cobalt".to_string(),
             theme_name: "Volcano Cobalt".to_string(),
             active_theme_id: None,
             density: DensityPreset::Normal,

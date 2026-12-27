@@ -135,182 +135,205 @@ pub fn sync_theme_tokens(cx: &mut App) {
     Theme::sync_base(cx);
 }
 
-/// Applies the rounded Midnight / Cobalt / High Contrast / Light workbench palette to ThemeColor + ThemeTokens.
-/// Title Bar and Status Bar are intentionally borderless so the 4 outer panel cards float cleanly.
-pub fn apply_workbench_theme(dark: bool, high_contrast: bool, radius_px: f32, cx: &mut App) {
+pub struct BuiltinThemeSpec {
+    pub name: &'static str,
+    pub dark: bool,
+    pub high_contrast: bool,
+    pub background: u32,
+    pub surface: u32,
+    pub elevated: u32,
+    pub tab_bar: u32,
+    pub border: u32,
+    pub input_border: u32,
+    pub foreground: u32,
+    pub muted_fg: u32,
+    pub primary: u32,
+    pub primary_hover: u32,
+    pub primary_active: u32,
+    pub ring: u32,
+    pub selection: u32,
+    pub button_bg: u32,
+}
+
+/// 10 full-token built-in themes covering dark, high-contrast, and light aesthetics.
+pub fn builtin_themes() -> &'static [BuiltinThemeSpec] {
+    &[
+        BuiltinThemeSpec {
+            name: "Volcano Cobalt",
+            dark: true, high_contrast: false,
+            background: 0x0c0e16ff, surface: 0x151822ff, elevated: 0x1c202eff, tab_bar: 0x10131cff,
+            border: 0x333a4dff, input_border: 0x3f465cff, foreground: 0xe8eaf3ff, muted_fg: 0x9ca3b8ff,
+            primary: 0x2563ebff, primary_hover: 0x3b82f6ff, primary_active: 0x1d4ed8ff,
+            ring: 0x60a5faff, selection: 0x2563eb44, button_bg: 0x242836ff,
+        },
+        BuiltinThemeSpec {
+            name: "High Contrast",
+            dark: true, high_contrast: true,
+            background: 0x000000ff, surface: 0x000000ff, elevated: 0x080c12ff, tab_bar: 0x000000ff,
+            border: 0x6fc3dfff, input_border: 0x6fc3dfff, foreground: 0xffffffff, muted_fg: 0xd1d5dbff,
+            primary: 0x2563ebff, primary_hover: 0x3b82f6ff, primary_active: 0x1d4ed8ff,
+            ring: 0xf59e0bff, selection: 0x04395eff, button_bg: 0x0c1118ff,
+        },
+        BuiltinThemeSpec {
+            name: "High Contrast Light",
+            dark: false, high_contrast: true,
+            background: 0xffffffff, surface: 0xffffffff, elevated: 0xf1f5f9ff, tab_bar: 0xf8fafcff,
+            border: 0x0f172aff, input_border: 0x0f172aff, foreground: 0x000000ff, muted_fg: 0x334155ff,
+            primary: 0x0052ccff, primary_hover: 0x0747a6ff, primary_active: 0x003884ff,
+            ring: 0x0052ccff, selection: 0xcce0ffff, button_bg: 0xe2e8f0ff,
+        },
+        BuiltinThemeSpec {
+            name: "Daylight Cobalt",
+            dark: false, high_contrast: false,
+            background: 0xeef2f8ff, surface: 0xffffffff, elevated: 0xf8fafcff, tab_bar: 0xf1f5f9ff,
+            border: 0xcbd5e1ff, input_border: 0x94a3b8ff, foreground: 0x0f172aff, muted_fg: 0x475569ff,
+            primary: 0x2563ebff, primary_hover: 0x1d4ed8ff, primary_active: 0x1e40afff,
+            ring: 0x2563ebff, selection: 0x2563eb26, button_bg: 0xe2e8f0ff,
+        },
+        BuiltinThemeSpec {
+            name: "Obsidian Violet",
+            dark: true, high_contrast: false,
+            background: 0x0d0b14ff, surface: 0x161224ff, elevated: 0x1f1a31ff, tab_bar: 0x110e1cff,
+            border: 0x3b3158ff, input_border: 0x4c3f70ff, foreground: 0xede9feff, muted_fg: 0xa79ec4ff,
+            primary: 0x7c3aedff, primary_hover: 0x8b5cf6ff, primary_active: 0x6d28d9ff,
+            ring: 0xa78bfaff, selection: 0x7c3aed44, button_bg: 0x241e38ff,
+        },
+        BuiltinThemeSpec {
+            name: "Nordic Frost",
+            dark: true, high_contrast: false,
+            background: 0x151a22ff, surface: 0x1e2530ff, elevated: 0x26303fff, tab_bar: 0x19202aff,
+            border: 0x364457ff, input_border: 0x475870ff, foreground: 0xe2edf8ff, muted_fg: 0x93a8c1ff,
+            primary: 0x0284c7ff, primary_hover: 0x0ea5e9ff, primary_active: 0x0369a1ff,
+            ring: 0x38bdf8ff, selection: 0x0284c744, button_bg: 0x283242ff,
+        },
+        BuiltinThemeSpec {
+            name: "Forest Slate",
+            dark: true, high_contrast: false,
+            background: 0x0e1612ff, surface: 0x15221cff, elevated: 0x1d2e26ff, tab_bar: 0x111c17ff,
+            border: 0x2d483bff, input_border: 0x3b5c4cff, foreground: 0xe6f4ecff, muted_fg: 0x93b8a5ff,
+            primary: 0x059669ff, primary_hover: 0x10b981ff, primary_active: 0x047857ff,
+            ring: 0x34d399ff, selection: 0x05966944, button_bg: 0x1f3128ff,
+        },
+        BuiltinThemeSpec {
+            name: "Solarized Amber",
+            dark: true, high_contrast: false,
+            background: 0x001f27ff, surface: 0x052b35ff, elevated: 0x093642ff, tab_bar: 0x02252eff,
+            border: 0x1a4f5eff, input_border: 0x276273ff, foreground: 0xeee8d5ff, muted_fg: 0x93a1a1ff,
+            primary: 0xd97706ff, primary_hover: 0xf59e0bff, primary_active: 0xb45309ff,
+            ring: 0xfbbf24ff, selection: 0xd9770644, button_bg: 0x0c3e4bff,
+        },
+        BuiltinThemeSpec {
+            name: "Rose Quartz",
+            dark: true, high_contrast: false,
+            background: 0x170f16ff, surface: 0x221721ff, elevated: 0x2d1f2cff, tab_bar: 0x1c121bff,
+            border: 0x4c3048ff, input_border: 0x5f3c5aff, foreground: 0xfce7f3ff, muted_fg: 0xc29db4ff,
+            primary: 0xe11d48ff, primary_hover: 0xf43f5eff, primary_active: 0xbe123cff,
+            ring: 0xfb7185ff, selection: 0xe11d4844, button_bg: 0x332231ff,
+        },
+        BuiltinThemeSpec {
+            name: "Midnight Graphite",
+            dark: true, high_contrast: false,
+            background: 0x121214ff, surface: 0x1b1b1fff, elevated: 0x242429ff, tab_bar: 0x161619ff,
+            border: 0x35353dff, input_border: 0x45454fff, foreground: 0xf4f4f5ff, muted_fg: 0xa1a1aaff,
+            primary: 0x3b82f6ff, primary_hover: 0x60a5faff, primary_active: 0x2563ebff,
+            ring: 0x60a5faff, selection: 0x3b82f644, button_bg: 0x27272dff,
+        },
+    ]
+}
+
+/// Applies any of the 10 built-in full-token themes.
+/// Title Bar and Status Bar stay intentionally borderless so the 4 outer sections float cleanly.
+pub fn apply_named_theme(name: &str, radius_px: f32, cx: &mut App) {
+    let spec = builtin_themes()
+        .iter()
+        .find(|t| t.name.eq_ignore_ascii_case(name))
+        .unwrap_or(&builtin_themes()[0]);
     {
         let theme = Theme::global_mut(cx);
         theme.radius = px(radius_px);
         theme.radius_lg = px((radius_px * 1.25).max(radius_px));
         let c = &mut theme.colors;
         let transparent: Hsla = rgba(0x00000000).into();
-        if high_contrast && dark {
-            c.background = rgba(0x000000ff).into();
-            c.title_bar = rgba(0x000000ff).into();
-            c.title_bar_border = transparent;
-            c.status_bar = rgba(0x000000ff).into();
-            c.status_bar_border = transparent;
-            c.sidebar = rgba(0x000000ff).into();
-            c.sidebar_border = rgba(0x6fc3dfff).into();
-            c.sidebar_accent = rgba(0x04395eff).into();
-            c.sidebar_foreground = rgba(0xffffffff).into();
-            c.sidebar_primary = rgba(0x2563ebff).into();
-            c.sidebar_primary_foreground = rgba(0xffffffff).into();
-            c.secondary = rgba(0x000000ff).into();
-            c.secondary_hover = rgba(0x111827ff).into();
-            c.secondary_active = rgba(0x04395eff).into();
-            c.secondary_foreground = rgba(0xffffffff).into();
-            c.popover = rgba(0x05070aff).into();
-            c.popover_foreground = rgba(0xffffffff).into();
-            c.border = rgba(0x6fc3dfff).into();
-            c.input = rgba(0x6fc3dfff).into();
-            c.foreground = rgba(0xffffffff).into();
-            c.muted = rgba(0x0a1018ff).into();
-            c.muted_foreground = rgba(0xd1d5dbff).into();
-            c.primary = rgba(0x2563ebff).into();
-            c.primary_hover = rgba(0x3b82f6ff).into();
-            c.primary_active = rgba(0x1d4ed8ff).into();
-            c.primary_foreground = rgba(0xffffffff).into();
-            c.button = rgba(0x0c1118ff).into();
-            c.button_hover = rgba(0x142438ff).into();
-            c.button_active = rgba(0x04395eff).into();
-            c.button_foreground = rgba(0xffffffff).into();
-            c.button_primary = rgba(0x2563ebff).into();
-            c.button_primary_hover = rgba(0x3b82f6ff).into();
-            c.button_primary_active = rgba(0x1d4ed8ff).into();
-            c.button_primary_foreground = rgba(0xffffffff).into();
-            c.button_secondary = rgba(0x0c1118ff).into();
-            c.button_secondary_hover = rgba(0x142438ff).into();
-            c.button_secondary_active = rgba(0x04395eff).into();
-            c.button_secondary_foreground = rgba(0xffffffff).into();
-            c.accent = rgba(0x04395eff).into();
-            c.accent_foreground = rgba(0xffffffff).into();
-            c.ring = rgba(0xf59e0bff).into(); // crisp amber focus ring matching high-contrast active box
-            c.selection = rgba(0x2563eb88).into();
-            c.list_active = rgba(0x04395eff).into();
-            c.list_active_border = rgba(0xf59e0bff).into();
-            c.list_hover = rgba(0x0f172aff).into();
-            c.tab_bar = rgba(0x000000ff).into();
-            c.tab = rgba(0x000000ff).into();
-            c.tab_foreground = rgba(0xd1d5dbff).into();
-            c.tab_active = rgba(0x000000ff).into();
-            c.tab_active_foreground = rgba(0xffffffff).into();
-            c.table = rgba(0x000000ff).into();
-            c.table_even = rgba(0x080c12ff).into();
-            c.table_head = rgba(0x000000ff).into();
-            c.table_head_foreground = rgba(0xffffffff).into();
-            c.table_hover = rgba(0x04395eff).into();
-            c.table_active = rgba(0x04395eff).into();
-            c.table_active_border = rgba(0xf59e0bff).into();
-            c.table_row_border = rgba(0x2b3e50ff).into();
-            c.success = rgba(0x4ade80ff).into();
-            c.warning = rgba(0xfbbf24ff).into();
-            c.danger = rgba(0xf87171ff).into();
-            c.info = rgba(0x6fc3dfff).into();
-        } else if dark {
-            c.background = rgba(0x0c0e16ff).into(); // outer panel canvas
-            c.title_bar = rgba(0x0c0e16ff).into();
-            c.title_bar_border = transparent;
-            c.status_bar = rgba(0x0c0e16ff).into();
-            c.status_bar_border = transparent;
-            c.sidebar = rgba(0x151822ff).into();
-            c.sidebar_border = rgba(0x333a4dff).into();
-            c.sidebar_accent = rgba(0x252a38ff).into();
-            c.sidebar_foreground = rgba(0xe8eaf3ff).into();
-            c.sidebar_primary = rgba(0x2563ebff).into();
-            c.sidebar_primary_foreground = rgba(0xffffffff).into();
-            c.secondary = rgba(0x151822ff).into();
-            c.secondary_hover = rgba(0x222633ff).into();
-            c.secondary_active = rgba(0x2c3242ff).into();
-            c.secondary_foreground = rgba(0xe8eaf3ff).into();
-            c.popover = rgba(0x1b1f2cff).into();
-            c.popover_foreground = rgba(0xe8eaf3ff).into();
-            c.border = rgba(0x333a4dff).into();
-            c.input = rgba(0x3f465cff).into();
-            c.foreground = rgba(0xe8eaf3ff).into();
-            c.muted = rgba(0x252a38ff).into();
-            c.muted_foreground = rgba(0x9ca3b8ff).into();
-            c.primary = rgba(0x2563ebff).into();
-            c.primary_hover = rgba(0x3b82f6ff).into();
-            c.primary_active = rgba(0x1d4ed8ff).into();
-            c.primary_foreground = rgba(0xffffffff).into();
-            c.button = rgba(0x242836ff).into();
-            c.button_hover = rgba(0x2e3345ff).into();
-            c.button_active = rgba(0x383e54ff).into();
-            c.button_foreground = rgba(0xe8eaf3ff).into();
-            c.button_primary = rgba(0x2563ebff).into();
-            c.button_primary_hover = rgba(0x3b82f6ff).into();
-            c.button_primary_active = rgba(0x1d4ed8ff).into();
-            c.button_primary_foreground = rgba(0xffffffff).into();
-            c.button_secondary = rgba(0x242836ff).into();
-            c.button_secondary_hover = rgba(0x2e3345ff).into();
-            c.button_secondary_active = rgba(0x383e54ff).into();
-            c.button_secondary_foreground = rgba(0xe8eaf3ff).into();
-            c.accent = rgba(0x2a3b6bff).into();
-            c.accent_foreground = rgba(0xf1f5ffff).into();
-            c.ring = rgba(0x60a5faff).into(); // crisp cobalt focus ring
-            c.selection = rgba(0x2563eb66).into();
-            c.list_active = rgba(0x2563eb33).into();
-            c.list_active_border = rgba(0x60a5faff).into();
-            c.list_hover = rgba(0x252a38ff).into();
-            c.tab_bar = rgba(0x10131cff).into();
-            c.tab = rgba(0x10131cff).into();
-            c.tab_foreground = rgba(0x9ca3b8ff).into();
-            c.tab_active = rgba(0x191d29ff).into();
-            c.tab_active_foreground = rgba(0xf1f5ffff).into();
-            c.table = rgba(0x151822ff).into();
-            c.table_even = rgba(0x1b1f2c88).into();
-            c.table_head = rgba(0x10131cff).into();
-            c.table_head_foreground = rgba(0xcfd4e3ff).into();
-            c.table_hover = rgba(0x252a38ff).into();
-            c.table_active = rgba(0x2563eb55).into();
-            c.table_active_border = rgba(0x60a5faff).into();
-            c.table_row_border = rgba(0x252a38ff).into();
+        let bg = rgba(spec.background).into();
+        let surf = rgba(spec.surface).into();
+        let elev = rgba(spec.elevated).into();
+        let tbar = rgba(spec.tab_bar).into();
+        let brd = rgba(spec.border).into();
+        let inp = rgba(spec.input_border).into();
+        let fg = rgba(spec.foreground).into();
+        let mfg = rgba(spec.muted_fg).into();
+        let pri = rgba(spec.primary).into();
+        let prih = rgba(spec.primary_hover).into();
+        let pria = rgba(spec.primary_active).into();
+        let ring = rgba(spec.ring).into();
+        let sel = rgba(spec.selection).into();
+        let btn = rgba(spec.button_bg).into();
+        let white: Hsla = rgba(0xffffffff).into();
+
+        c.background = bg;
+        c.title_bar = bg;
+        c.title_bar_border = transparent;
+        c.status_bar = bg;
+        c.status_bar_border = transparent;
+        c.sidebar = surf;
+        c.sidebar_border = brd;
+        c.sidebar_accent = elev;
+        c.sidebar_foreground = fg;
+        c.sidebar_primary = pri;
+        c.sidebar_primary_foreground = white;
+        c.secondary = surf;
+        c.secondary_hover = elev;
+        c.secondary_active = sel;
+        c.secondary_foreground = fg;
+        c.popover = elev;
+        c.popover_foreground = fg;
+        c.border = brd;
+        c.input = inp;
+        c.foreground = fg;
+        c.muted = elev;
+        c.muted_foreground = mfg;
+        c.primary = pri;
+        c.primary_hover = prih;
+        c.primary_active = pria;
+        c.primary_foreground = white;
+        c.button = btn;
+        c.button_hover = elev;
+        c.button_active = sel;
+        c.button_foreground = fg;
+        c.button_primary = pri;
+        c.button_primary_hover = prih;
+        c.button_primary_active = pria;
+        c.button_primary_foreground = white;
+        c.button_secondary = btn;
+        c.button_secondary_hover = elev;
+        c.button_secondary_active = sel;
+        c.button_secondary_foreground = fg;
+        c.accent = sel;
+        c.accent_foreground = fg;
+        c.ring = ring;
+        c.selection = sel;
+        c.list_active = sel;
+        c.list_active_border = ring;
+        c.list_hover = elev;
+        c.tab_bar = tbar;
+        c.tab = tbar;
+        c.tab_foreground = mfg;
+        c.tab_active = surf;
+        c.tab_active_foreground = fg;
+        c.table = surf;
+        c.table_even = elev.opacity(0.45);
+        c.table_head = tbar;
+        c.table_head_foreground = fg;
+        c.table_hover = elev;
+        c.table_active = sel;
+        c.table_active_border = ring;
+        c.table_row_border = brd.opacity(0.5);
+        if spec.dark {
             c.success = rgba(0x4ade80ff).into();
             c.warning = rgba(0xfbbf24ff).into();
             c.danger = rgba(0xf87171ff).into();
             c.info = rgba(0x60a5faff).into();
         } else {
-            c.background = rgba(0xeef2f8ff).into();
-            c.title_bar = rgba(0xeef2f8ff).into();
-            c.title_bar_border = transparent;
-            c.status_bar = rgba(0xeef2f8ff).into();
-            c.status_bar_border = transparent;
-            c.sidebar = rgba(0xffffffff).into();
-            c.sidebar_border = rgba(0xcbd5e1ff).into();
-            c.secondary = rgba(0xffffffff).into();
-            c.secondary_hover = rgba(0xf1f5f9ff).into();
-            c.secondary_active = rgba(0xe2e8f0ff).into();
-            c.secondary_foreground = rgba(0x0f172aff).into();
-            c.popover = rgba(0xffffffff).into();
-            c.border = rgba(0xcbd5e1ff).into();
-            c.input = rgba(0x94a3b8ff).into();
-            c.foreground = rgba(0x0f172aff).into();
-            c.muted_foreground = rgba(0x475569ff).into();
-            c.primary = rgba(0x2563ebff).into();
-            c.primary_hover = rgba(0x1d4ed8ff).into();
-            c.primary_active = rgba(0x1e40afff).into();
-            c.primary_foreground = rgba(0xffffffff).into();
-            c.button = rgba(0xe2e8f0ff).into();
-            c.button_hover = rgba(0xcbd5e1ff).into();
-            c.button_active = rgba(0xb4c0d0ff).into();
-            c.button_foreground = rgba(0x0f172aff).into();
-            c.button_primary = rgba(0x2563ebff).into();
-            c.button_primary_hover = rgba(0x1d4ed8ff).into();
-            c.button_primary_active = rgba(0x1e40afff).into();
-            c.button_primary_foreground = rgba(0xffffffff).into();
-            c.ring = rgba(0x2563ebff).into();
-            c.selection = rgba(0x2563eb33).into();
-            c.list_active = rgba(0x2563eb1e).into();
-            c.list_active_border = rgba(0x2563ebff).into();
-            c.tab_bar = rgba(0xf1f5f9ff).into();
-            c.tab_active = rgba(0xffffffff).into();
-            c.tab_active_foreground = rgba(0x0f172aff).into();
-            c.table = rgba(0xffffffff).into();
-            c.table_even = rgba(0xf8fafcff).into();
-            c.table_head = rgba(0xf1f5f9ff).into();
-            c.table_active = rgba(0x2563eb33).into();
-            c.table_active_border = rgba(0x2563ebff).into();
             c.success = rgba(0x16a34aff).into();
             c.warning = rgba(0xd97706ff).into();
             c.danger = rgba(0xdc2626ff).into();
