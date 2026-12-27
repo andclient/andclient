@@ -160,6 +160,35 @@ impl CellValue {
             Self::Json(v) => v.clone(),
         }
     }
+
+    pub fn to_sql_literal(&self) -> String {
+        match self {
+            Self::Null => "NULL".to_string(),
+            Self::Bool(b) => if *b { "1".to_string() } else { "0".to_string() },
+            Self::Int(i) => i.to_string(),
+            Self::Float(f) => format!("{f}"),
+            Self::Text(s) => format!("'{}'", s.replace('\'', "''")),
+            Self::Bytes(b) => format!("X'{}'", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+            Self::Json(v) => format!("'{}'", v.to_string().replace('\'', "''")),
+        }
+    }
+
+    pub fn parse_edited(raw: &str, treat_as_null: bool, prev: &CellValue) -> Self {
+        if treat_as_null || raw.eq_ignore_ascii_case("NULL") {
+            return Self::Null;
+        }
+        match prev {
+            Self::Int(_) => raw.trim().parse::<i64>().map(Self::Int).unwrap_or_else(|_| Self::Text(raw.to_string())),
+            Self::Float(_) => raw.trim().parse::<f64>().map(Self::Float).unwrap_or_else(|_| Self::Text(raw.to_string())),
+            Self::Bool(_) => match raw.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" => Self::Bool(true),
+                "false" | "0" | "no" => Self::Bool(false),
+                _ => Self::Text(raw.to_string()),
+            },
+            Self::Json(_) => serde_json::from_str::<Value>(raw).map(Self::Json).unwrap_or_else(|_| Self::Text(raw.to_string())),
+            _ => Self::Text(raw.to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

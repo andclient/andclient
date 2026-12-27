@@ -48,6 +48,11 @@ pub fn parse_hex_color(raw: &str) -> Option<Hsla> {
     Some(rgba(val).into())
 }
 
+/// Single unified corner radius shared by ALL buttons, inputs, selects, and inline pills.
+pub fn control_radius(radius_px: f32) -> f32 {
+    radius_px.clamp(0.0, 8.0)
+}
+
 /// Maps DensityPreset to gpui-component control size (bigger, comfortable defaults).
 pub fn control_size(density: DensityPreset) -> Size {
     match density {
@@ -250,8 +255,9 @@ pub fn apply_named_theme(name: &str, radius_px: f32, cx: &mut App) {
         .unwrap_or(&builtin_themes()[0]);
     {
         let theme = Theme::global_mut(cx);
-        theme.radius = px(radius_px);
-        theme.radius_lg = px((radius_px * 1.25).max(radius_px));
+        let ctrl_r = control_radius(radius_px);
+        theme.radius = px(ctrl_r);
+        theme.radius_lg = px(ctrl_r);
         let c = &mut theme.colors;
         let transparent: Hsla = rgba(0x00000000).into();
         let bg = rgba(spec.background).into();

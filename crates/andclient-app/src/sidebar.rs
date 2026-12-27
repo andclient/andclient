@@ -103,6 +103,7 @@ impl PrimarySideBarPanel {
         let fg = cx.theme().foreground;
         let hover_bg = cx.theme().list_active;
 
+        let ctrl_r = px(crate::state::control_radius(self.store.read(cx).prefs.radius_px));
         // Clean centered outlined action buttons matching target reference chrome
         let action_btn = |id: &'static str, label: &'static str, handler: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>| {
             div()
@@ -110,7 +111,7 @@ impl PrimarySideBarPanel {
                 .w_full()
                 .max_w(px(260.))
                 .h(px(30.))
-                .rounded_sm()
+                .rounded(ctrl_r)
                 .bg(cx.theme().background)
                 .border_1()
                 .border_color(border)
@@ -236,7 +237,7 @@ impl PrimarySideBarPanel {
                 div().p_2().child(
                     div()
                         .px_1p5()
-                        .rounded_md()
+                        .rounded(px(crate::state::control_radius(self.store.read(cx).prefs.radius_px)))
                         .bg(cx.theme().background)
                         .border_1()
                         .border_color(cx.theme().input)
@@ -447,7 +448,7 @@ impl PrimarySideBarPanel {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(div().flex_1().min_w(px(140.)).px_1p5().rounded_sm().bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.ext_search_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
+                            .child(div().flex_1().min_w(px(140.)).px_1p5().rounded(px(crate::state::control_radius(self.store.read(cx).prefs.radius_px))).bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.ext_search_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
                             .child(
                                 Button::new("ext-refresh")
                                     .icon(LucideIcon::RefreshCw)
@@ -458,14 +459,21 @@ impl PrimarySideBarPanel {
                             ),
                     )
                     .child(
-                        h_flex().gap_1().flex_wrap().children(
-                            [("all", "All"), ("installed", "Installed"), ("extension", "Ext"), ("driver", "Drivers"), ("theme", "Themes")]
+                        h_flex().gap_1().children(
+                            [("all", "All"), ("installed", "On"), ("extension", "Ext"), ("driver", "Drv"), ("theme", "Thm")]
                                 .into_iter()
                                 .map(|(key, label)| {
                                     let active = self.ext_filter == key;
                                     Button::new(SharedString::from(format!("ext-f-{key}")))
                                         .label(label)
-                                        .with_size(ctrl_sz)
+                                        .tooltip(match key {
+                                            "installed" => "Installed packages",
+                                            "extension" => "Extensions",
+                                            "driver" => "Drivers",
+                                            "theme" => "Themes",
+                                            _ => "All packages",
+                                        })
+                                        .xsmall()
                                         .when(active, |b| b.primary())
                                         .when(!active, |b| b.ghost())
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -629,7 +637,7 @@ impl PrimarySideBarPanel {
                     _ => {}
                 }
             }))
-            .child(div().p_2().child(div().px_1p5().rounded_sm().bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.db_filter_input).appearance(false).focus_bordered(false).with_size(ctrl_sz))))
+            .child(div().p_2().child(div().px_1p5().rounded(px(crate::state::control_radius(self.store.read(cx).prefs.radius_px))).bg(cx.theme().background).border_1().border_color(cx.theme().input).child(Input::new(&self.db_filter_input).appearance(false).focus_bordered(false).with_size(ctrl_sz))))
             .child(
                 v_flex()
                     .flex_1()

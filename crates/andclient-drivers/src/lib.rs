@@ -208,6 +208,57 @@ impl DriverHub {
         let cmd = format!("GET {key}");
         self.execute_sql(profile, &cmd)
     }
+
+    /// Executes a batch of DML statements atomically (SQLite transaction) or sequentially on remote engines.
+    pub fn execute_batch_dml(&self, profile: &ConnProfile, statements: &[String]) -> Result<usize, CoreError> {
+        if statements.is_empty() {
+            return Ok(0);
+        }
+        if profile.read_only {
+            return Err(CoreError::ReadOnly("Connection is read-only; disable read-only mode to save changes.".into()));
+        }
+        match profile.engine {
+            EngineKind::Sqlite => {
+                let mut conn = rusqlite::Connection::open(&profile.file_path)
+                    .map_err(|e| CoreError::Connection(e.to_string()))?;
+                let tx = conn.transaction().map_err(|e| CoreError::Query(e.to_string()))?;
+                let mut affected = 0usize;
+                for sql in statements {
+                    let n = tx.execute(sql, []).map_err(|e| CoreError::Query(format!("{e} (SQL: {sql})")))?;
+                    affected += n;
+                }
+                tx.commit().map_err(|e| CoreError::Query(e.to_string()))?;
+                Ok(affected)
+            }
+            EngineKind::Postgres => {
+                let mut total = 0usize;
+                for sql in statements {
+                    let r = self.rt.block_on(pg_query(profile, sql))?;
+                    total += r.affected_rows.unwrap_or(1) as usize;
+                }
+                Ok(total)
+            }
+            EngineKind::Mysql => {
+                let mut total = 0usize;
+                for sql in statements {
+                    let r = self.rt.block_on(mysql_query(profile, sql))?;
+                    total += r.affected_rows.unwrap_or(1) as usize;
+                }
+                Ok(total)
+            }
+            _ => Err(CoreError::Invalid("Inline CRUD saving is supported for SQLite, PostgreSQL, and MySQL connections.".into())),
+        }
+    }
+
+    /// Returns primary key column names for a table (empty if none detected).
+    pub fn fetch_table_pk_columns(&self, profile: &ConnProfile, schema: &str, table: &str) -> Vec<String> {
+        if let Ok(info) = self.inspect_schema(profile) {
+            if let Some(t) = info.tables.iter().find(|t| t.name == table && (schema.is_empty() || t.schema == schema || t.schema == "main")) {
+                return t.columns.iter().filter(|c| c.primary_key).map(|c| c.name.clone()).collect();
+            }
+        }
+        Vec::new()
+    }
 }
 
 // ---- SQLite (bundled real engine) ----
@@ -978,6 +1029,20 @@ pub fn http_request(
                 req = req.header(k, v);
             }
             if let Some(b) = body { req.send(b) } else { req.send_empty() }
+        }
+        "HEAD" => {
+            let mut req = agent.head(url).header("User-Agent", concat!("andclient/", env!("CARGO_PKG_VERSION")));
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            req.call()
+        }
+        "OPTIONS" => {
+            let mut req = agent.options(url).header("User-Agent", concat!("andclient/", env!("CARGO_PKG_VERSION")));
+            for (k, v) in headers {
+                req = req.header(k, v);
+            }
+            req.call()
         }
         other => return Err(CoreError::Invalid(format!("Unsupported HTTP method: {other}"))),
     }

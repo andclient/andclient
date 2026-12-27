@@ -1,19 +1,21 @@
 //! andclient — extensible native workbench with floating rounded cards, curved volcano tabs,
 //! live focus rings, hierarchical DB session controls, integrated terminal, and dynamic plugins.
 
+mod api_client;
+mod data_grid;
 mod detail_panels;
 mod dock_skin;
 mod icons;
 mod panels;
 mod sidebar;
 mod state;
-mod table_view;
 mod terminal;
 
 use andclient_core::{
     ActivityLocation, ConnProfile, DensityPreset, EngineKind, PackageManifest, ThemePalette,
     process_rss_mb,
 };
+use api_client::ApiClientPanel;
 use detail_panels::{ExtensionWorkbenchPanel, PackageDetailPanel, SettingsPanel};
 use dock_skin::WorkbenchDockSkin;
 use gpui_kit::assets::{AllAssets, IconName as LucideIcon};
@@ -30,13 +32,13 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use icons::{engine_badge, resolve_icon};
 use panels::{
-    ApiClientPanel, InspectorPanel, McpPanel, OutputPanel, ProblemsPanel, SqlConsolePanel,
+    InspectorPanel, McpPanel, OutputPanel, ProblemsPanel, SqlConsolePanel,
     TableBrowserPanel, WelcomePanel, WorkbenchActionEvent,
 };
 use sidebar::PrimarySideBarPanel;
 use state::{
     DependencyDenial, InstallOutcome, WorkbenchStore, apply_named_theme, builtin_themes,
-    control_size, parse_hex_color, sync_theme_tokens,
+    control_radius, control_size, parse_hex_color, sync_theme_tokens,
 };
 use std::collections::BTreeMap;
 use terminal::TerminalPanel;
@@ -1070,7 +1072,7 @@ impl WorkbenchShell {
                                 .h(px(36.))
                                 .px_2p5()
                                 .gap_2()
-                                .rounded_md()
+                                .rounded(px(control_radius(self.store.read(cx).prefs.radius_px)))
                                 .bg(cx.theme().background)
                                 .border_1()
                                 .border_color(cx.theme().input)
@@ -1311,11 +1313,11 @@ impl Render for WorkbenchShell {
                                 .child(Icon::new(LucideIcon::Layers).xsmall().text_color(muted))
                                 .child(div().text_xs().font_weight(FontWeight::MEDIUM).text_color(cx.theme().foreground).child("andclient")),
                         )
-                        // Clean centered command palette bar matching reference chrome
+                        // Clean centered command palette bar with unified control rounding
                         .child(
                             h_flex()
                                 .id("tb-cmd-center")
-                                .h(px(24.)).px_3().gap_2().rounded_md().bg(cx.theme().background).border_1().border_color(border)
+                                .h(px(24.)).px_3().gap_2().rounded(px(control_radius(prefs.radius_px))).bg(cx.theme().background).border_1().border_color(border)
                                 .min_w(px(340.)).max_w(px(520.)).flex_1().cursor_pointer().items_center().justify_center()
                                 .hover(|s| s.border_color(cx.theme().ring))
                                 .on_click(cx.listener(|this, _, _, cx| { this.close_popovers(); this.palette_selected_ix = 0; this.palette_open = true; cx.notify(); }))

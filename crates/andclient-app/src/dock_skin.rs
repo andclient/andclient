@@ -336,20 +336,26 @@ fn quarter_circle_to(
     path.cubic_bezier_to(to, from + (corner - from) * K, to + (corner - to) * K);
 }
 
+/// Paints an active tab with BOTH smooth rounded top corners AND smooth concave
+/// outward-flaring bottom corners meeting the continuous 1px baseline.
+/// Uses the exact same fill color (`cx.theme().tab_active`) as every panel body!
 fn active_tab_curve_shape(is_first: bool, curve: Pixels, bg: Hsla, line_col: Hsla) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
             let left = bounds.origin.x;
             let right = left + bounds.size.width;
-            let top = bounds.origin.y;
-            let bottom = top + bounds.size.height;
-            let c = curve.min((bounds.size.height * 0.32).max(px(4.))).min(bounds.size.width * 0.25);
+            let top = bounds.origin.y + if is_first { px(0.) } else { px(3.) };
+            let bottom = bounds.origin.y + bounds.size.height;
+            let h = (bottom - top).max(px(12.));
+            let c = curve.min(h * 0.28).max(px(4.)).min(bounds.size.width * 0.22);
+            let top_r = curve.min(h * 0.28).max(px(4.)).min(bounds.size.width * 0.22);
             let y_base = bottom - px(0.5);
+            let y_top = top + px(0.5);
 
             let wall_l = if is_first { left } else { left + c };
             let wall_r = right - c;
-            if wall_r <= wall_l + px(4.) {
+            if wall_r <= wall_l + top_r * 1.5 {
                 return;
             }
 
@@ -357,15 +363,18 @@ fn active_tab_curve_shape(is_first: bool, curve: Pixels, bg: Hsla, line_col: Hsl
             if is_first {
                 fill.move_to(point(left, bottom));
                 fill.line_to(point(left, top));
-                fill.line_to(point(wall_r, top));
+                fill.line_to(point(wall_r - top_r, top));
+                quarter_circle_to(&mut fill, point(wall_r - top_r, top), point(wall_r, top), point(wall_r, top + top_r));
                 fill.line_to(point(wall_r, bottom - c));
                 quarter_circle_to(&mut fill, point(wall_r, bottom - c), point(wall_r, bottom), point(right, bottom));
                 fill.line_to(point(left, bottom));
             } else {
                 fill.move_to(point(left, bottom));
                 quarter_circle_to(&mut fill, point(left, bottom), point(wall_l, bottom), point(wall_l, bottom - c));
-                fill.line_to(point(wall_l, top));
-                fill.line_to(point(wall_r, top));
+                fill.line_to(point(wall_l, top + top_r));
+                quarter_circle_to(&mut fill, point(wall_l, top + top_r), point(wall_l, top), point(wall_l + top_r, top));
+                fill.line_to(point(wall_r - top_r, top));
+                quarter_circle_to(&mut fill, point(wall_r - top_r, top), point(wall_r, top), point(wall_r, top + top_r));
                 fill.line_to(point(wall_r, bottom - c));
                 quarter_circle_to(&mut fill, point(wall_r, bottom - c), point(wall_r, bottom), point(right, bottom));
                 fill.line_to(point(left, bottom));
@@ -376,14 +385,21 @@ fn active_tab_curve_shape(is_first: bool, curve: Pixels, bg: Hsla, line_col: Hsl
             }
 
             let mut stroke = PathBuilder::stroke(px(1.));
-            if !is_first {
+            if is_first {
+                stroke.move_to(point(wall_r - top_r, y_top));
+                quarter_circle_to(&mut stroke, point(wall_r - top_r, y_top), point(wall_r, y_top), point(wall_r, y_top + top_r));
+                stroke.line_to(point(wall_r, y_base - c));
+                quarter_circle_to(&mut stroke, point(wall_r, y_base - c), point(wall_r, y_base), point(right, y_base));
+            } else {
                 stroke.move_to(point(left, y_base));
                 quarter_circle_to(&mut stroke, point(left, y_base), point(wall_l, y_base), point(wall_l, y_base - c));
-                stroke.line_to(point(wall_l, top));
+                stroke.line_to(point(wall_l, y_top + top_r));
+                quarter_circle_to(&mut stroke, point(wall_l, y_top + top_r), point(wall_l, y_top), point(wall_l + top_r, y_top));
+                stroke.line_to(point(wall_r - top_r, y_top));
+                quarter_circle_to(&mut stroke, point(wall_r - top_r, y_top), point(wall_r, y_top), point(wall_r, y_top + top_r));
+                stroke.line_to(point(wall_r, y_base - c));
+                quarter_circle_to(&mut stroke, point(wall_r, y_base - c), point(wall_r, y_base), point(right, y_base));
             }
-            stroke.move_to(point(wall_r, top));
-            stroke.line_to(point(wall_r, y_base - c));
-            quarter_circle_to(&mut stroke, point(wall_r, y_base - c), point(wall_r, y_base), point(right, y_base));
             if let Ok(path) = stroke.build() {
                 window.paint_path(path, line_col);
             }
@@ -410,7 +426,7 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
 
         div()
             .id(("wb-tab-group", node_id))
-            .bg(cx.theme().secondary)
+            .bg(cx.theme().tab_active)
             .when(is_left_sb && show_act, |el| {
                 el.when(gapped, |e| e.rounded_r(r))
                     .border_t_1()
@@ -464,9 +480,9 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
             (st.prefs.volcano_tabs, st.prefs.radius_px)
         };
         let active_ix = group.active_ix().min(panels.len().saturating_sub(1));
-        let curve = px(radius.clamp(4.0, 9.0));
+        let curve = px(radius.clamp(4.0, 8.0));
         let strip_bg = cx.theme().tab_bar;
-        let active_bg = cx.theme().secondary;
+        let active_bg = cx.theme().tab_active;
         let line_col = cx.theme().border;
         let fg = cx.theme().foreground;
         let muted = cx.theme().tab_foreground;

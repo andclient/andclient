@@ -5,7 +5,7 @@
 
 use crate::icons::{package_tint, resolve_icon};
 use crate::panels::{WorkbenchActionEvent, tab_title_with_icon};
-use crate::state::{WorkbenchStore, builtin_themes, control_size, parse_hex_color};
+use crate::state::{WorkbenchStore, builtin_themes, control_radius, control_size, parse_hex_color};
 use andclient_core::{
     DensityPreset, KeymapPreset, PackageKind, PackageManifest, SettingFieldType, UiPreferences,
 };
@@ -97,7 +97,7 @@ impl Render for PackageDetailPanel {
         let is_installed = installed_rec.is_some();
         let is_enabled = installed_rec.as_ref().map(|r| r.enabled).unwrap_or(false);
         let (tint_fg, tint_bg) = package_tint(m.kind, &m.id);
-        let card = cx.theme().secondary;
+        let card = cx.theme().tab_active;
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let ok = cx.theme().success;
@@ -187,7 +187,7 @@ impl Render for PackageDetailPanel {
                                 } else if let Some(h) = clean.strip_prefix("## ") {
                                     div().pt_2().text_sm().font_weight(FontWeight::BOLD).text_color(tint_fg).child(h.to_string())
                                 } else {
-                                    div().text_xs().text_color(muted).child(line.to_string())
+                                    div().text_xs().text_color(muted).child(line.replace("**", ""))
                                 }
                             })),
                     )
@@ -474,7 +474,7 @@ impl Render for SettingsPanel {
             )
         };
         let border = cx.theme().border;
-        let card = cx.theme().secondary;
+        let card = cx.theme().tab_active;
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let ring = cx.theme().ring;
@@ -499,7 +499,7 @@ impl Render for SettingsPanel {
                             .h(px(34.))
                             .px_2p5()
                             .gap_2()
-                            .rounded_md()
+                            .rounded(px(control_radius(prefs.radius_px)))
                             .bg(cx.theme().background)
                             .border_1()
                             .border_color(cx.theme().input)
@@ -1113,7 +1113,7 @@ fn tree_item(
         .pl(px(10.0 + depth as f32 * 14.0))
         .pr_2()
         .py_1p5()
-        .rounded_md()
+        .rounded(px(4.))
         .border_1()
         .border_color(if active { ring } else { Hsla::from(rgba(0x00000000)) })
         .items_center()
@@ -1203,7 +1203,7 @@ impl Render for ExtensionWorkbenchPanel {
             .size_full()
             .p_6()
             .gap_4()
-            .bg(cx.theme().secondary)
+            .bg(cx.theme().tab_active)
             .overflow_hidden()
             .child(
                 h_flex().gap_3().items_center()

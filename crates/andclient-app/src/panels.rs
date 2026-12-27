@@ -1,23 +1,20 @@
 //! Core editor, data grid, API client, welcome, inspector, output, problems, and MCP panels.
 
+use crate::data_grid::{DataGridView, GridEvent};
 use crate::icons::resolve_icon;
-use crate::state::{InspectorPayload, WorkbenchStore, control_size};
-use crate::table_view::ResultTableDelegate;
+use crate::state::{InspectorPayload, WorkbenchStore, control_radius, control_size};
 use andclient_core::{
     EngineKind, KeymapPreset, PackageManifest, QueryResult, ThemePalette, build_table_query,
 };
-use andclient_drivers::http_request;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::dock::{Panel as BasePanel, PanelEvent};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{Panel, PanelControl};
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_kit::component::resizable::{resizable_panel, v_resizable};
-use gpui_kit::component::table::{DataTable, TableEvent, TableState};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
 pub enum WorkbenchActionEvent {
@@ -92,7 +89,7 @@ impl Render for WelcomePanel {
             (st.prefs.clone(), st.registry.packages.clone(), st.registry.counts())
         };
         let ctrl_sz = control_size(prefs.density);
-        let card = cx.theme().secondary;
+        let card = cx.theme().tab_active;
         let fg = cx.theme().foreground;
         let muted = cx.theme().muted_foreground;
         let accent = cx.theme().primary;
@@ -294,8 +291,10 @@ pub struct TableBrowserPanel {
     limit: usize,
     page: usize,
     json_mode: bool,
-    table_state: Entity<TableState<ResultTableDelegate>>,
+    grid: Entity<DataGridView>,
     json_editor: Entity<EditorState>,
+    pk_cols: Vec<String>,
+    dirty_count: usize,
     status: String,
     selection_label: String,
     _subs: Vec<Subscription>,
@@ -324,12 +323,17 @@ impl TableBrowserPanel {
                 .line_number(true)
                 .soft_wrap(false)
         });
-        let table_state = cx.new(|cx| {
-            TableState::new(ResultTableDelegate::new(QueryResult::empty("")), window, cx)
-                .cell_selectable(true)
-                .row_selectable(true)
-                .col_selectable(true)
-        });
+        let pk_cols = store
+            .read(cx)
+            .find_connection(&conn_id)
+            .cloned()
+            .map(|p| store.read(cx).hub.fetch_table_pk_columns(&p, &schema, &table_name))
+            .unwrap_or_default();
+        let editable = store
+            .read(cx)
+            .find_connection(&conn_id)
+            .is_some_and(|p| matches!(p.engine, EngineKind::Sqlite | EngineKind::Postgres | EngineKind::Mysql) && !p.read_only);
+        let grid = cx.new(|cx| DataGridView::new(QueryResult::empty(""), editable, window, cx));
 
         let mut panel = Self {
             focus_handle: cx.focus_handle(),
@@ -342,8 +346,10 @@ impl TableBrowserPanel {
             limit: default_limit,
             page: 0,
             json_mode: false,
-            table_state: table_state.clone(),
+            grid: grid.clone(),
             json_editor,
+            pk_cols,
+            dirty_count: 0,
             status: "Ready".to_string(),
             selection_label: "No cell".to_string(),
             _subs: Vec::new(),
@@ -361,39 +367,30 @@ impl TableBrowserPanel {
                 this.reload(window, cx);
             }
         });
-        let sub_table = cx.subscribe_in(&table_state, window, |this, tbl, ev: &TableEvent, _, cx| {
-            match ev {
-                TableEvent::SelectCell(row_ix, col_ix) => {
-                    let del = tbl.read(cx).delegate();
-                    let col = del.result.columns.get(*col_ix).map(|c| c.name.clone()).unwrap_or_default();
-                    let val = del.cell_value(*row_ix, *col_ix).map(|v| v.display()).unwrap_or_default();
-                    let row_json = del.row_json_pretty(*row_ix);
-                    this.selection_label = format!("R{} · C{} ({col})", row_ix + 1, col_ix + 1);
+        let sub_grid = cx.subscribe_in(&grid, window, |this, _, ev: &GridEvent, window, cx| {
+            match ev.clone() {
+                GridEvent::SelectionChanged { label, column, value, row_json } => {
+                    this.selection_label = label;
                     this.store.update(cx, |st, cx| {
-                        st.inspector = InspectorPayload::Cell { column: col, value: val, row_json };
+                        st.inspector = InspectorPayload::Cell { column, value, row_json };
                         cx.notify();
                     });
                     cx.emit(WorkbenchActionEvent::InspectUpdated);
                     cx.notify();
                 }
-                TableEvent::SelectRow(row_ix) => {
-                    let row_json = tbl.read(cx).delegate().row_json_pretty(*row_ix);
-                    this.selection_label = format!("Row {} selected", row_ix + 1);
-                    this.store.update(cx, |st, cx| {
-                        st.inspector = InspectorPayload::Cell {
-                            column: format!("Row {}", row_ix + 1),
-                            value: row_json.clone(),
-                            row_json,
-                        };
-                        cx.notify();
-                    });
-                    cx.emit(WorkbenchActionEvent::InspectUpdated);
+                GridEvent::DirtyChanged(n) => {
+                    this.dirty_count = n;
                     cx.notify();
                 }
-                _ => {}
+                GridEvent::LoadMore => {
+                    this.load_more(window, cx);
+                }
+                GridEvent::RequestSave => {
+                    this.save_changes(window, cx);
+                }
             }
         });
-        panel._subs = vec![sub_where, sub_order, sub_table];
+        panel._subs = vec![sub_where, sub_order, sub_grid];
         panel.reload(window, cx);
         panel
     }
@@ -404,35 +401,30 @@ impl TableBrowserPanel {
             return;
         };
         let hub = self.store.read(cx).hub.clone();
+        self.page = 0;
         let res = if matches!(profile.engine, EngineKind::Redis | EngineKind::Valkey) {
             hub.fetch_redis_key(&profile, &self.table_name)
         } else {
             let where_clause = self.where_input.read(cx).value().to_string();
             let order_by = self.order_input.read(cx).value().to_string();
-            let sql = build_table_query(
-                profile.engine,
-                &self.schema,
-                &self.table_name,
-                &where_clause,
-                &order_by,
-                self.limit,
-                self.page * self.limit,
-            );
+            let sql = build_table_query(profile.engine, &self.schema, &self.table_name, &where_clause, &order_by, self.limit, 0);
             hub.execute_sql(&profile, &sql)
         };
 
         match res {
-            Ok(data) => {
-                self.status = format!("{} rows · {} ms · page {}", data.rows.len(), data.elapsed_ms, self.page + 1);
+            Ok(mut data) => {
+                for col in &mut data.columns {
+                    col.primary_key = self.pk_cols.iter().any(|p| p == &col.name);
+                }
+                let has_more = !matches!(profile.engine, EngineKind::Redis | EngineKind::Valkey) && data.rows.len() >= self.limit;
+                self.status = format!("{} rows · {} ms", data.rows.len(), data.elapsed_ms);
                 let json_pretty = data.to_json_pretty();
                 self.store.update(cx, |st, cx| {
                     st.record_query_summary(&self.conn_id, &data);
                     cx.notify();
                 });
-                self.table_state.update(cx, |tbl, cx| {
-                    tbl.delegate_mut().set_result(data);
-                    tbl.refresh(cx);
-                });
+                self.dirty_count = 0;
+                self.grid.update(cx, |g, cx| g.set_result(data, has_more, cx));
                 self.json_editor.update(cx, |ed, cx| ed.set_value(json_pretty, window, cx));
                 cx.emit(WorkbenchActionEvent::LogsUpdated);
             }
@@ -446,6 +438,86 @@ impl TableBrowserPanel {
             }
         }
         cx.notify();
+    }
+
+    pub fn load_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.store.read(cx).find_connection(&self.conn_id).cloned() else {
+            return;
+        };
+        if matches!(profile.engine, EngineKind::Redis | EngineKind::Valkey) {
+            return;
+        }
+        let next_page = self.page + 1;
+        let where_clause = self.where_input.read(cx).value().to_string();
+        let order_by = self.order_input.read(cx).value().to_string();
+        let sql = build_table_query(profile.engine, &self.schema, &self.table_name, &where_clause, &order_by, self.limit, next_page * self.limit);
+        let hub = self.store.read(cx).hub.clone();
+        if let Ok(more) = hub.execute_sql(&profile, &sql) {
+            let has_more = more.rows.len() >= self.limit;
+            self.page = next_page;
+            self.grid.update(cx, |g, cx| g.append_rows(more, has_more, cx));
+            let total = self.grid.read(cx).result.rows.len();
+            self.status = format!("{total} rows loaded");
+            let json_pretty = self.grid.read(cx).result.to_json_pretty();
+            self.json_editor.update(cx, |ed, cx| ed.set_value(json_pretty, window, cx));
+            cx.notify();
+        }
+    }
+
+    fn preview_dml(&mut self, cx: &mut Context<Self>) {
+        let engine = self.store.read(cx).find_connection(&self.conn_id).map(|c| c.engine).unwrap_or(EngineKind::Sqlite);
+        match self.grid.read(cx).build_dml_statements(engine, &self.schema, &self.table_name, &self.pk_cols) {
+            Ok(stmts) => {
+                let body = if stmts.is_empty() {
+                    "// No staged CRUD changes.".to_string()
+                } else {
+                    stmts.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n")
+                };
+                self.store.update(cx, |st, cx| {
+                    st.inspector = InspectorPayload::Message { title: format!("SQL Preview ({} stmts)", stmts.len()), body };
+                    cx.notify();
+                });
+                cx.emit(WorkbenchActionEvent::InspectUpdated);
+            }
+            Err(e) => cx.emit(WorkbenchActionEvent::StatusMessage(e)),
+        }
+    }
+
+    fn save_changes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(profile) = self.store.read(cx).find_connection(&self.conn_id).cloned() else {
+            return;
+        };
+        let stmts = match self.grid.read(cx).build_dml_statements(profile.engine, &self.schema, &self.table_name, &self.pk_cols) {
+            Ok(s) => s,
+            Err(e) => {
+                cx.emit(WorkbenchActionEvent::StatusMessage(e));
+                return;
+            }
+        };
+        if stmts.is_empty() {
+            return;
+        }
+        let hub = self.store.read(cx).hub.clone();
+        match hub.execute_batch_dml(&profile, &stmts) {
+            Ok(affected) => {
+                self.store.update(cx, |st, cx| {
+                    st.push_log(format!("Committed {} CRUD statement(s) ({affected} rows affected) on '{}'", stmts.len(), self.table_name));
+                    cx.notify();
+                });
+                cx.emit(WorkbenchActionEvent::StatusMessage(format!("Saved {affected} row change(s)")));
+                self.reload(window, cx);
+            }
+            Err(e) => {
+                self.status = format!("Save failed: {e}");
+                self.store.update(cx, |st, cx| {
+                    st.push_problem(format!("CRUD commit failed on '{}': {e}", self.table_name));
+                    cx.notify();
+                });
+                cx.emit(WorkbenchActionEvent::LogsUpdated);
+                cx.emit(WorkbenchActionEvent::StatusMessage(format!("Save failed: {e}")));
+                cx.notify();
+            }
+        }
     }
 }
 
@@ -469,32 +541,35 @@ impl Panel for TableBrowserPanel {
 
 impl Render for TableBrowserPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let density = self.store.read(cx).prefs.density;
+        let (density, radius_px) = {
+            let st = self.store.read(cx);
+            (st.prefs.density, st.prefs.radius_px)
+        };
         let ctrl_sz = control_size(density);
-        let _border = cx.theme().border;
+        let ctrl_r = px(control_radius(radius_px));
+        let body_bg = cx.theme().tab_active;
         let muted = cx.theme().muted_foreground;
-        let bar_bg = cx.theme().tab_bar;
 
         v_flex()
             .size_full()
-            .bg(cx.theme().secondary)
+            .bg(body_bg)
             .overflow_hidden()
             .child(
                 h_flex()
                     .px_3()
                     .py_2()
                     .gap_2()
-                    .bg(bar_bg)
+                    .bg(body_bg)
                     .items_center()
                     .flex_wrap()
                     .child(Icon::new(LucideIcon::Funnel).small().text_color(muted))
-                    .child(div().flex_1().min_w(px(230.)).px_2().rounded_sm().border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.where_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
-                    .child(div().w(px(195.)).min_w(px(150.)).px_2().rounded_sm().border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.order_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
+                    .child(div().flex_1().min_w(px(230.)).px_2().rounded(ctrl_r).border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.where_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
+                    .child(div().w(px(195.)).min_w(px(150.)).px_2().rounded(ctrl_r).border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.order_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
                     .child(
                         Button::new("tbl-apply")
                             .icon(LucideIcon::Play)
                             .label("Apply")
-                            .tooltip("Run WHERE and ORDER BY filter")
+                            .tooltip("Run WHERE and ORDER BY filter (Enter)")
                             .primary()
                             .with_size(ctrl_sz)
                             .on_click(cx.listener(|this, _, window, cx| {
@@ -519,7 +594,7 @@ impl Render for TableBrowserPanel {
                     .child(
                         Button::new("tbl-limit")
                             .label(format!("LIMIT {}", self.limit))
-                            .tooltip("Cycle page row limit")
+                            .tooltip("Cycle batch size for scroll-to-load")
                             .with_size(ctrl_sz)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.limit = match this.limit { 50 => 200, 200 => 500, 500 => 1000, _ => 50 };
@@ -540,7 +615,7 @@ impl Render for TableBrowserPanel {
                     .px_3()
                     .py_1p5()
                     .gap_2()
-                    .bg(bar_bg)
+                    .bg(body_bg)
                     .items_center()
                     .justify_between()
                     .flex_wrap()
@@ -548,64 +623,37 @@ impl Render for TableBrowserPanel {
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(
-                                Button::new("tbl-mode-grid")
-                                    .icon(LucideIcon::Table2)
-                                    .label("Table")
-                                    .tooltip("View as spreadsheet grid")
-                                    .with_size(ctrl_sz)
-                                    .when(!self.json_mode, |b| b.primary())
-                                    .when(self.json_mode, |b| b.ghost())
-                                    .on_click(cx.listener(|this, _, _, cx| { this.json_mode = false; cx.notify(); })),
-                            )
-                            .child(
-                                Button::new("tbl-mode-json")
-                                    .icon(LucideIcon::Braces)
-                                    .label("JSON")
-                                    .tooltip("View as formatted selectable JSON")
-                                    .with_size(ctrl_sz)
-                                    .when(self.json_mode, |b| b.primary())
-                                    .when(!self.json_mode, |b| b.ghost())
-                                    .on_click(cx.listener(|this, _, _, cx| { this.json_mode = true; cx.notify(); })),
-                            )
-                            .child(
-                                Button::new("tbl-copy-csv")
-                                    .icon(LucideIcon::Copy)
-                                    .label("CSV")
-                                    .tooltip("Copy visible rows as CSV")
-                                    .ghost()
-                                    .with_size(ctrl_sz)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let csv = this.table_state.read(cx).delegate().result.to_delimited(',');
-                                        cx.write_to_clipboard(ClipboardItem::new_string(csv));
-                                        cx.emit(WorkbenchActionEvent::StatusMessage("Copied CSV".into()));
-                                    })),
-                            )
-                            .child(
-                                Button::new("tbl-copy-json")
-                                    .label("JSON")
-                                    .tooltip("Copy visible rows as JSON")
-                                    .ghost()
-                                    .with_size(ctrl_sz)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let j = this.table_state.read(cx).delegate().result.to_json_pretty();
-                                        cx.write_to_clipboard(ClipboardItem::new_string(j));
-                                        cx.emit(WorkbenchActionEvent::StatusMessage("Copied JSON".into()));
-                                    })),
-                            )
-                            .child(
-                                Button::new("tbl-copy-sql")
-                                    .label("SQL")
-                                    .tooltip("Copy visible rows as SQL INSERT statements")
-                                    .ghost()
-                                    .with_size(ctrl_sz)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let engine = this.store.read(cx).find_connection(&this.conn_id).map(|c| c.engine).unwrap_or(EngineKind::Sqlite);
-                                        let sql = this.table_state.read(cx).delegate().result.to_sql_inserts(&this.table_name, engine);
-                                        cx.write_to_clipboard(ClipboardItem::new_string(sql));
-                                        cx.emit(WorkbenchActionEvent::StatusMessage("Copied SQL INSERTs".into()));
-                                    })),
-                            ),
+                            .child(Button::new("tbl-mode-grid").icon(LucideIcon::Table2).label("Table").with_size(ctrl_sz).when(!self.json_mode, |b| b.primary()).when(self.json_mode, |b| b.ghost()).on_click(cx.listener(|this, _, _, cx| { this.json_mode = false; cx.notify(); })))
+                            .child(Button::new("tbl-mode-json").icon(LucideIcon::Braces).label("JSON").with_size(ctrl_sz).when(self.json_mode, |b| b.primary()).when(!self.json_mode, |b| b.ghost()).on_click(cx.listener(|this, _, _, cx| { this.json_mode = true; cx.notify(); })))
+                            .child(Button::new("tbl-add-row").icon(LucideIcon::Plus).label("Row").tooltip("Insert blank row").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| this.grid.update(cx, |g, cx| g.insert_blank_row(cx)))))
+                            .child(Button::new("tbl-del-row").icon(LucideIcon::Trash).label("Del").tooltip("Mark selected row(s) for deletion").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| this.grid.update(cx, |g, cx| g.toggle_delete_selected_rows(cx)))))
+                            .child(Button::new("tbl-set-null").label("NULL").tooltip("Set selected cell(s) to NULL").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| this.grid.update(cx, |g, cx| g.set_selected_cells_null(cx)))))
+                            .when(self.dirty_count > 0, |el| {
+                                el.child(Button::new("tbl-preview-sql").icon(LucideIcon::CodeXml).label("SQL Diff").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| this.preview_dml(cx))))
+                                    .child(Button::new("tbl-revert").icon(LucideIcon::RotateCcw).label("Revert").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| this.grid.update(cx, |g, cx| g.revert_all(cx)))))
+                                    .child(Button::new("tbl-save-crud").icon(LucideIcon::Save).label(format!("Save ({})", self.dirty_count)).primary().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| this.save_changes(window, cx))))
+                            })
+                            .child(Button::new("tbl-copy-tsv").icon(LucideIcon::Copy).label("TSV").tooltip("Copy selected cells as TSV").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
+                                let tsv = this.grid.read(cx).copy_selection_tsv();
+                                cx.write_to_clipboard(ClipboardItem::new_string(tsv));
+                                cx.emit(WorkbenchActionEvent::StatusMessage("Copied selection as TSV".into()));
+                            })))
+                            .child(Button::new("tbl-copy-csv").label("CSV").tooltip("Copy rows as CSV").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
+                                let csv = this.grid.read(cx).result.to_delimited(',');
+                                cx.write_to_clipboard(ClipboardItem::new_string(csv));
+                                cx.emit(WorkbenchActionEvent::StatusMessage("Copied CSV".into()));
+                            })))
+                            .child(Button::new("tbl-copy-json").label("JSON").tooltip("Copy rows as JSON").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
+                                let j = this.grid.read(cx).result.to_json_pretty();
+                                cx.write_to_clipboard(ClipboardItem::new_string(j));
+                                cx.emit(WorkbenchActionEvent::StatusMessage("Copied JSON".into()));
+                            })))
+                            .child(Button::new("tbl-copy-sql").label("SQL").tooltip("Copy rows as INSERT SQL").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
+                                let engine = this.store.read(cx).find_connection(&this.conn_id).map(|c| c.engine).unwrap_or(EngineKind::Sqlite);
+                                let sql = this.grid.read(cx).result.to_sql_inserts(&this.table_name, engine);
+                                cx.write_to_clipboard(ClipboardItem::new_string(sql));
+                                cx.emit(WorkbenchActionEvent::StatusMessage("Copied SQL INSERTs".into()));
+                            }))),
                     )
                     .child(
                         h_flex()
@@ -615,44 +663,23 @@ impl Render for TableBrowserPanel {
                                 div()
                                     .px_2()
                                     .py_0p5()
-                                    .rounded_sm()
+                                    .rounded(ctrl_r)
                                     .bg(cx.theme().list_active)
                                     .border_1()
-                                    .border_color(cx.theme().list_active_border.opacity(0.6))
+                                    .border_color(cx.theme().ring.opacity(0.6))
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(cx.theme().foreground)
                                     .child(self.selection_label.clone()),
                             )
-                            .child(div().text_xs().text_color(muted).child(self.status.clone()))
-                            .child(
-                                Button::new("tbl-prev")
-                                    .icon(LucideIcon::ChevronLeft)
-                                    .tooltip("Previous page")
-                                    .ghost()
-                                    .with_size(ctrl_sz)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if this.page > 0 { this.page -= 1; this.reload(window, cx); }
-                                    })),
-                            )
-                            .child(
-                                Button::new("tbl-next")
-                                    .icon(LucideIcon::ChevronRight)
-                                    .tooltip("Next page")
-                                    .ghost()
-                                    .with_size(ctrl_sz)
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.page += 1;
-                                        this.reload(window, cx);
-                                    })),
-                            ),
+                            .child(div().text_xs().text_color(muted).child(self.status.clone())),
                     ),
             )
             .child(
                 div().flex_1().min_h_0().size_full().child(if self.json_mode {
                     Editor::new(&self.json_editor).size_full().readonly(true).bordered(false).into_any_element()
                 } else {
-                    DataTable::new(&self.table_state).stripe(false).bordered(false).into_any_element()
+                    self.grid.clone().into_any_element()
                 }),
             )
     }
@@ -666,7 +693,7 @@ pub struct SqlConsolePanel {
     focus_handle: FocusHandle,
     store: Entity<WorkbenchStore>,
     editor: Entity<EditorState>,
-    table_state: Entity<TableState<ResultTableDelegate>>,
+    grid: Entity<DataGridView>,
     json_editor: Entity<EditorState>,
     json_mode: bool,
     status: String,
@@ -675,7 +702,7 @@ pub struct SqlConsolePanel {
 
 impl SqlConsolePanel {
     pub fn new(store: Entity<WorkbenchStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let initial_sql = "-- Execute SQL against the active connection\nSELECT o.order_number, g.name AS organization, o.status, o.total_cents, o.currency, o.metadata_json\nFROM orders o\nJOIN organizations g ON g.id = o.org_id\nORDER BY o.total_cents DESC;";
+        let initial_sql = "-- Execute SQL with Cmd/Ctrl+Enter or click Run\nSELECT o.order_number, g.name AS organization, o.status, o.total_cents, o.currency, o.metadata_json\nFROM orders o\nJOIN organizations g ON g.id = o.org_id\nORDER BY o.total_cents DESC;";
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language("sql".to_string())
@@ -690,20 +717,11 @@ impl SqlConsolePanel {
                 .line_number(true)
                 .soft_wrap(false)
         });
-        let table_state = cx.new(|cx| {
-            TableState::new(ResultTableDelegate::new(QueryResult::empty("")), window, cx)
-                .cell_selectable(true)
-                .row_selectable(true)
-                .col_selectable(true)
-        });
-        let sub_table = cx.subscribe_in(&table_state, window, |this, tbl, ev: &TableEvent, _, cx| {
-            if let TableEvent::SelectCell(r, c) = ev {
-                let del = tbl.read(cx).delegate();
-                let col = del.result.columns.get(*c).map(|x| x.name.clone()).unwrap_or_default();
-                let val = del.cell_value(*r, *c).map(|v| v.display()).unwrap_or_default();
-                let row_json = del.row_json_pretty(*r);
+        let grid = cx.new(|cx| DataGridView::new(QueryResult::empty(""), false, window, cx));
+        let sub_grid = cx.subscribe_in(&grid, window, |this, _, ev: &GridEvent, _, cx| {
+            if let GridEvent::SelectionChanged { column, value, row_json, .. } = ev.clone() {
                 this.store.update(cx, |st, cx| {
-                    st.inspector = InspectorPayload::Cell { column: col, value: val, row_json };
+                    st.inspector = InspectorPayload::Cell { column, value, row_json };
                     cx.notify();
                 });
                 cx.emit(WorkbenchActionEvent::InspectUpdated);
@@ -713,11 +731,11 @@ impl SqlConsolePanel {
             focus_handle: cx.focus_handle(),
             store,
             editor,
-            table_state,
+            grid,
             json_editor,
             json_mode: false,
             status: "Ready".to_string(),
-            _subs: vec![sub_table],
+            _subs: vec![sub_grid],
         }
     }
 
@@ -736,10 +754,7 @@ impl SqlConsolePanel {
                     st.record_query_summary(&profile.id, &data);
                     cx.notify();
                 });
-                self.table_state.update(cx, |t, cx| {
-                    t.delegate_mut().set_result(data);
-                    t.refresh(cx);
-                });
+                self.grid.update(cx, |g, cx| g.set_result(data, false, cx));
                 self.json_editor.update(cx, |ed, cx| ed.set_value(json_pretty, window, cx));
                 cx.emit(WorkbenchActionEvent::LogsUpdated);
             }
@@ -782,64 +797,43 @@ impl Render for SqlConsolePanel {
                 st.prefs.density,
             )
         };
-        let has_result = !self.table_state.read(cx).delegate().result.columns.is_empty();
+        let has_result = !self.grid.read(cx).result.columns.is_empty();
         let ctrl_sz = control_size(density);
-        let _border = cx.theme().border;
+        let body_bg = cx.theme().tab_active;
         let muted = cx.theme().muted_foreground;
 
         v_flex()
+            .id("sql-console-root")
             .size_full()
-            .bg(cx.theme().secondary)
+            .bg(body_bg)
             .overflow_hidden()
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                let m = ev.keystroke.modifiers;
+                if (m.platform || m.control) && ev.keystroke.key == "enter" {
+                    this.run_sql(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 h_flex()
                     .px_3()
                     .py_1p5()
                     .gap_2()
-                    .bg(cx.theme().tab_bar)
+                    .bg(body_bg)
                     .items_center()
                     .justify_between()
                     .child(
                         h_flex()
                             .gap_1p5()
                             .items_center()
-                            .child(
-                                Button::new("sql-run")
-                                    .icon(LucideIcon::Play)
-                                    .label("Run")
-                                    .tooltip("Execute SQL query")
-                                    .outline()
-                                    .with_size(ctrl_sz)
-                                    .on_click(cx.listener(|this, _, window, cx| this.run_sql(window, cx))),
-                            )
-                            .child(
-                                Button::new("sql-mode-tbl")
-                                    .label("Table")
-                                    .with_size(ctrl_sz)
-                                    .when(!self.json_mode, |b| b.outline())
-                                    .when(self.json_mode, |b| b.ghost())
-                                    .on_click(cx.listener(|this, _, _, cx| { this.json_mode = false; cx.notify(); })),
-                            )
-                            .child(
-                                Button::new("sql-mode-json")
-                                    .label("JSON")
-                                    .with_size(ctrl_sz)
-                                    .when(self.json_mode, |b| b.outline())
-                                    .when(!self.json_mode, |b| b.ghost())
-                                    .on_click(cx.listener(|this, _, _, cx| { this.json_mode = true; cx.notify(); })),
-                            )
-                            .child(
-                                Button::new("sql-copy-csv")
-                                    .icon(LucideIcon::Copy)
-                                    .label("CSV")
-                                    .ghost()
-                                    .with_size(ctrl_sz)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        let csv = this.table_state.read(cx).delegate().result.to_delimited(',');
-                                        cx.write_to_clipboard(ClipboardItem::new_string(csv));
-                                        cx.emit(WorkbenchActionEvent::StatusMessage("Copied CSV".into()));
-                                    })),
-                            ),
+                            .child(Button::new("sql-run").icon(LucideIcon::Play).label("Run").tooltip("Execute SQL (Cmd/Ctrl+Enter)").primary().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| this.run_sql(window, cx))))
+                            .child(Button::new("sql-mode-tbl").label("Table").with_size(ctrl_sz).when(!self.json_mode, |b| b.primary()).when(self.json_mode, |b| b.ghost()).on_click(cx.listener(|this, _, _, cx| { this.json_mode = false; cx.notify(); })))
+                            .child(Button::new("sql-mode-json").label("JSON").with_size(ctrl_sz).when(self.json_mode, |b| b.primary()).when(!self.json_mode, |b| b.ghost()).on_click(cx.listener(|this, _, _, cx| { this.json_mode = true; cx.notify(); })))
+                            .child(Button::new("sql-copy-csv").icon(LucideIcon::Copy).label("TSV").tooltip("Copy selected cells as TSV").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
+                                let tsv = this.grid.read(cx).copy_selection_tsv();
+                                cx.write_to_clipboard(ClipboardItem::new_string(tsv));
+                                cx.emit(WorkbenchActionEvent::StatusMessage("Copied selection as TSV".into()));
+                            }))),
                     )
                     .child(
                         h_flex()
@@ -854,19 +848,7 @@ impl Render for SqlConsolePanel {
                     v_resizable("sql-split")
                         .with_handle_appearance(std::rc::Rc::new(|handle, _, cx| {
                             let active = !matches!(handle.state(), gpui_kit::base::ResizeHandleState::Idle);
-                            Some(
-                                div()
-                                    .flex_none()
-                                    .w_full()
-                                    .h(px(6.))
-                                    .mt(px(-3.))
-                                    .mb(px(-3.))
-                                    .cursor_row_resize()
-                                    .flex()
-                                    .items_center()
-                                    .child(div().w_full().h(px(if active { 2.0 } else { 0.0 })).bg(cx.theme().ring))
-                                    .into_any_element(),
-                            )
+                            Some(div().flex_none().w_full().h(px(6.)).mt(px(-3.)).mb(px(-3.)).cursor_row_resize().flex().items_center().child(div().w_full().h(px(if active { 2.0 } else { 0.0 })).bg(cx.theme().ring)).into_any_element())
                         }))
                         .child(
                             resizable_panel()
@@ -884,12 +866,12 @@ impl Render for SqlConsolePanel {
                                     .p_6()
                                     .child(Icon::new(LucideIcon::Play).small().text_color(muted))
                                     .child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(cx.theme().foreground).child("No query results yet"))
-                                    .child(div().text_xs().text_color(muted).child("Click Run to execute the SQL above against the active connection."))
+                                    .child(div().text_xs().text_color(muted).child("Press Cmd/Ctrl+Enter or click Run to execute SQL."))
                                     .into_any_element()
                             } else if self.json_mode {
                                 Editor::new(&self.json_editor).size_full().readonly(true).bordered(false).into_any_element()
                             } else {
-                                DataTable::new(&self.table_state).stripe(false).bordered(false).into_any_element()
+                                self.grid.clone().into_any_element()
                             })),
                         ),
                 ),
@@ -898,219 +880,7 @@ impl Render for SqlConsolePanel {
 }
 
 // ============================================================================
-// 4. API Client Panel (Requires ext-api-client + driver-http-rest)
-// ============================================================================
-
-pub struct ApiClientPanel {
-    focus_handle: FocusHandle,
-    store: Entity<WorkbenchStore>,
-    method: String,
-    url_input: Entity<InputState>,
-    body_editor: Entity<EditorState>,
-    response_editor: Entity<EditorState>,
-    status: String,
-}
-
-impl ApiClientPanel {
-    pub fn new(store: Entity<WorkbenchStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let url_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .default_value("https://aaclient.cc.cd/api/v1/stats")
-                .placeholder("https://...")
-        });
-        let body_editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("json".to_string())
-                .line_number(true)
-        });
-        let response_editor = cx.new(|cx| {
-            EditorState::new(window, cx)
-                .language("json".to_string())
-                .line_number(true)
-                .default_value("// Click Send to execute an HTTP request using the HTTP REST Driver")
-        });
-        Self {
-            focus_handle: cx.focus_handle(),
-            store,
-            method: "GET".to_string(),
-            url_input,
-            body_editor,
-            response_editor,
-            status: "Ready".to_string(),
-        }
-    }
-
-    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let has_driver = self.store.read(cx).registry.is_enabled("driver-http-rest");
-        if !has_driver {
-            self.status = "HTTP REST Driver required".to_string();
-            self.response_editor.update(cx, |ed, cx| {
-                ed.set_value("// Install 'driver-http-rest' from Extensions to execute HTTP requests.".to_string(), window, cx);
-            });
-            cx.emit(WorkbenchActionEvent::StatusMessage("Install HTTP REST Driver (driver-http-rest) first".into()));
-            cx.notify();
-            return;
-        }
-        let url = self.url_input.read(cx).value().to_string();
-        let body_raw = self.body_editor.read(cx).value().to_string();
-        let body = if body_raw.trim().is_empty() || self.method == "GET" { None } else { Some(body_raw.as_str()) };
-        let mut headers = BTreeMap::new();
-        if body.is_some() {
-            headers.insert("Content-Type".to_string(), "application/json".to_string());
-        }
-        match http_request(&self.method, &url, &headers, body) {
-            Ok(out) => {
-                self.status = format!("HTTP {} · {} ms · {} bytes", out.status, out.elapsed_ms, out.body.len());
-                let pretty = serde_json::from_str::<serde_json::Value>(&out.body)
-                    .and_then(|v| serde_json::to_string_pretty(&v))
-                    .unwrap_or(out.body);
-                self.response_editor.update(cx, |ed, cx| ed.set_value(pretty, window, cx));
-                self.store.update(cx, |st, cx| {
-                    st.push_log(format!("HTTP {} {} -> {} ({} ms)", self.method, url, out.status, out.elapsed_ms));
-                    cx.notify();
-                });
-                cx.emit(WorkbenchActionEvent::LogsUpdated);
-            }
-            Err(e) => {
-                self.status = format!("Error: {e}");
-                self.response_editor.update(cx, |ed, cx| ed.set_value(format!("{e}"), window, cx));
-            }
-        }
-        cx.notify();
-    }
-}
-
-impl EventEmitter<PanelEvent> for ApiClientPanel {}
-impl EventEmitter<WorkbenchActionEvent> for ApiClientPanel {}
-impl Focusable for ApiClientPanel {
-    fn focus_handle(&self, _: &App) -> FocusHandle { self.focus_handle.clone() }
-}
-impl BasePanel for ApiClientPanel {
-    fn panel_name(&self) -> &'static str { "api_client" }
-    fn dump(&self, _: &App) -> gpui_kit::base::dock::PanelState { gpui_kit::base::dock::PanelState::new(self.panel_name()) }
-}
-impl Panel for ApiClientPanel {
-    fn tab_name(&self, _: &App) -> Option<SharedString> { Some("API Client".into()) }
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        tab_title_with_icon(LucideIcon::Globe, "API Client")
-    }
-    fn inner_padding(&self, _: &App) -> bool { false }
-}
-
-impl Render for ApiClientPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (has_driver, http_manifest, density) = {
-            let st = self.store.read(cx);
-            (
-                st.registry.is_enabled("driver-http-rest"),
-                st.find_catalog_manifest("driver-http-rest"),
-                st.prefs.density,
-            )
-        };
-        let ctrl_sz = control_size(density);
-        let _border = cx.theme().border;
-        let muted = cx.theme().muted_foreground;
-        let warn = cx.theme().warning;
-
-        v_flex()
-            .size_full()
-            .bg(cx.theme().secondary)
-            .overflow_hidden()
-            .when(!has_driver, |el| {
-                el.child(
-                    h_flex()
-                        .px_3()
-                        .py_2()
-                        .gap_2()
-                        .bg(cx.theme().tab_bar)
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(Icon::new(LucideIcon::TriangleAlert).small().text_color(warn))
-                                .child(div().text_xs().text_color(cx.theme().foreground).child("No HTTP driver installed yet. Install 'driver-http-rest' (attaches to API Client) to send live requests.")),
-                        )
-                        .when_some(http_manifest.clone(), |row, m| {
-                            row.child(
-                                Button::new("api-install-driver")
-                                    .icon(LucideIcon::Download)
-                                    .label("Install HTTP Driver")
-                                    .primary()
-                                    .with_size(ctrl_sz)
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(WorkbenchActionEvent::InstallPackage(m.clone()));
-                                    })),
-                            )
-                        }),
-                )
-            })
-            .child(
-                h_flex()
-                    .p_2()
-                    .gap_2()
-                    .bg(cx.theme().tab_bar)
-                    .items_center()
-                    .child(
-                        Button::new("api-method")
-                            .label(self.method.clone())
-                            .tooltip("Cycle HTTP method")
-                            .with_size(ctrl_sz)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.method = match this.method.as_str() {
-                                    "GET" => "POST",
-                                    "POST" => "PUT",
-                                    "PUT" => "PATCH",
-                                    "PATCH" => "DELETE",
-                                    _ => "GET",
-                                }.to_string();
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().flex_1().min_w(px(220.)).px_1p5().rounded_md().border_1().border_color(cx.theme().input).bg(cx.theme().background).child(Input::new(&self.url_input).appearance(false).focus_bordered(false).with_size(ctrl_sz)))
-                    .child(
-                        Button::new("api-send")
-                            .icon(LucideIcon::Play)
-                            .label("Send")
-                            .primary()
-                            .with_size(ctrl_sz)
-                            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
-                    )
-                    .child(div().text_xs().text_color(muted).child(self.status.clone())),
-            )
-            .child(
-                div().flex_1().min_h_0().size_full().child(
-                    v_resizable("api-split")
-                        .with_handle_appearance(std::rc::Rc::new(|handle, _, cx| {
-                            let active = !matches!(handle.state(), gpui_kit::base::ResizeHandleState::Idle);
-                            Some(
-                                div()
-                                    .flex_none()
-                                    .w_full()
-                                    .h(px(6.))
-                                    .mt(px(-3.))
-                                    .mb(px(-3.))
-                                    .cursor_row_resize()
-                                    .flex()
-                                    .items_center()
-                                    .child(div().w_full().h(px(if active { 2.0 } else { 0.0 })).bg(cx.theme().ring))
-                                    .into_any_element(),
-                            )
-                        }))
-                        .child(
-                            resizable_panel().size(px(160.)).child(div().size_full().child(Editor::new(&self.body_editor).size_full().bordered(false))),
-                        )
-                        .child(
-                            resizable_panel().child(div().size_full().child(Editor::new(&self.response_editor).size_full().readonly(true).bordered(false))),
-                        ),
-                ),
-            )
-    }
-}
-
-// ============================================================================
-// 5. Inspector Panel (Secondary Side Bar — selectable cell & JSON viewer)
+// 4. Inspector Panel (Secondary Side Bar — selectable cell & JSON viewer)
 // ============================================================================
 
 pub struct InspectorPanel {
@@ -1177,14 +947,14 @@ impl Render for InspectorPanel {
 
         v_flex()
             .size_full()
-            .bg(cx.theme().secondary)
+            .bg(cx.theme().tab_active)
             .overflow_hidden()
             .when(!is_empty, |el| {
                 el.child(
                     h_flex()
                         .h(px(34.))
                         .px_3()
-                        .bg(cx.theme().tab_bar)
+                        .bg(cx.theme().tab_active)
                         .items_center()
                         .justify_between()
                         .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().foreground).truncate().child(self.heading.clone()))
@@ -1267,13 +1037,13 @@ impl Render for OutputPanel {
         let _border = cx.theme().border;
         v_flex()
             .size_full()
-            .bg(cx.theme().secondary)
+            .bg(cx.theme().tab_active)
             .overflow_hidden()
             .child(
                 h_flex()
                     .px_2()
                     .py_1()
-                    .bg(cx.theme().tab_bar)
+                    .bg(cx.theme().tab_active)
                     .justify_end()
                     .gap_1()
                     .child(
@@ -1348,13 +1118,13 @@ impl Render for ProblemsPanel {
         let _border = cx.theme().border;
         v_flex()
             .size_full()
-            .bg(cx.theme().secondary)
+            .bg(cx.theme().tab_active)
             .overflow_hidden()
             .child(
                 h_flex()
                     .px_2()
                     .py_1()
-                    .bg(cx.theme().tab_bar)
+                    .bg(cx.theme().tab_active)
                     .justify_end()
                     .child(
                         Button::new("prob-clear")
@@ -1426,13 +1196,13 @@ impl Render for McpPanel {
         let _border = cx.theme().border;
         v_flex()
             .size_full()
-            .bg(cx.theme().secondary)
+            .bg(cx.theme().tab_active)
             .overflow_hidden()
             .child(
                 h_flex()
                     .px_2()
                     .py_1()
-                    .bg(cx.theme().tab_bar)
+                    .bg(cx.theme().tab_active)
                     .justify_between()
                     .items_center()
                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Built-in MCP JSON-RPC 2.0 stdio server (`andclient mcp serve`)"))
