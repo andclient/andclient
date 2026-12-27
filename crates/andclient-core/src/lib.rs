@@ -519,7 +519,7 @@ pub struct UiPreferences {
 
 fn default_true() -> bool { true }
 fn default_dock_gap() -> f32 { 4.0 }
-fn default_nested_gap() -> f32 { 3.0 }
+fn default_nested_gap() -> f32 { 0.0 }
 fn default_focus_ring() -> f32 { 1.5 }
 fn default_mode() -> String { "db".to_string() }
 
@@ -533,9 +533,9 @@ impl Default for UiPreferences {
             density: DensityPreset::Normal,
             radius_px: 8.0,
             gapped_mode: true,
-            nested_gapped_mode: true,
+            nested_gapped_mode: false,
             dock_gap_px: 4.0,
-            dock_nested_gap_px: 3.0,
+            dock_nested_gap_px: 0.0,
             focus_ring_px: 1.5,
             volcano_tabs: true,
             show_activity_bar: true,

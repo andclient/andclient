@@ -5,7 +5,7 @@
 
 use crate::icons::{engine_badge, package_tint, resolve_icon};
 use crate::panels::{WorkbenchActionEvent, tab_title_with_icon};
-use crate::state::{InspectorPayload, WorkbenchStore};
+use crate::state::{InspectorPayload, WorkbenchStore, control_size, row_height_px};
 use andclient_core::{PackageManifest, SessionState};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::dock::{Panel as BasePanel, PanelEvent};
@@ -292,6 +292,7 @@ impl PrimarySideBarPanel {
         let fg = cx.theme().foreground;
         let warn = cx.theme().warning;
         let hover_bg = cx.theme().list_active;
+        let ctrl_sz = control_size(self.store.read(cx).prefs.density);
 
         h_flex()
             .id(SharedString::from(format!("ext-row-{}", m.id)))
@@ -354,7 +355,7 @@ impl PrimarySideBarPanel {
                                             Button::new(SharedString::from(format!("ext-inst-{}", m.id)))
                                                 .label("Install")
                                                 .primary()
-                                                .xsmall()
+                                                .with_size(ctrl_sz)
                                                 .on_click(cx.listener(move |_, _, _, cx| {
                                                     cx.emit(WorkbenchActionEvent::InstallPackage(m_install.clone()));
                                                 })),
@@ -367,7 +368,7 @@ impl PrimarySideBarPanel {
                                                 .icon(if is_enabled { LucideIcon::Settings } else { LucideIcon::Power })
                                                 .tooltip(if is_enabled { "Disable / Configure" } else { "Enable" })
                                                 .ghost()
-                                                .xsmall()
+                                                .with_size(ctrl_sz)
                                                 .on_click(cx.listener(move |_, _, _, cx| {
                                                     if is_enabled {
                                                         cx.emit(WorkbenchActionEvent::OpenSettings { section: Some(id_tog.clone()) });
@@ -414,26 +415,28 @@ impl PrimarySideBarPanel {
 
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
+        let ctrl_sz = control_size(self.store.read(cx).prefs.density);
 
         v_flex()
             .flex_1()
             .min_h_0()
             .child(
                 v_flex()
-                    .p_2()
-                    .gap_1p5()
+                    .p_2p5()
+                    .gap_2()
                     .border_b_1()
                     .border_color(border)
                     .child(
                         h_flex()
-                            .gap_1()
-                            .child(div().flex_1().child(Input::new(&self.ext_search_input).xsmall()))
+                            .gap_1p5()
+                            .items_center()
+                            .child(div().flex_1().min_w(px(140.)).child(Input::new(&self.ext_search_input).with_size(ctrl_sz)))
                             .child(
                                 Button::new("ext-refresh")
                                     .icon(LucideIcon::RefreshCw)
                                     .tooltip("Sync live Marketplace")
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::RefreshMarketplace))),
                             ),
                     )
@@ -445,7 +448,7 @@ impl PrimarySideBarPanel {
                                     let active = self.ext_filter == key;
                                     Button::new(SharedString::from(format!("ext-f-{key}")))
                                         .label(label)
-                                        .xsmall()
+                                        .with_size(ctrl_sz)
                                         .when(active, |b| b.primary())
                                         .when(!active, |b| b.ghost())
                                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -479,31 +482,144 @@ impl PrimarySideBarPanel {
 
     fn render_db_tree(&self, empty_msg: String, cx: &mut Context<Self>) -> AnyElement {
         let q = self.db_filter.trim().to_ascii_lowercase();
-        let (connections, active_id, schema_cache, sessions) = {
+        let (connections, active_id, selected_key, schema_cache, sessions, density) = {
             let st = self.store.read(cx);
-            (st.connections.clone(), st.active_connection_id.clone(), st.schema_cache.clone(), st.sessions.clone())
+            (
+                st.connections.clone(),
+                st.active_connection_id.clone(),
+                st.selected_tree_key.clone(),
+                st.schema_cache.clone(),
+                st.sessions.clone(),
+                st.prefs.density,
+            )
         };
+        let ctrl_sz = control_size(density);
+        let row_h = px(row_height_px(density));
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let fg = cx.theme().foreground;
-        let hover_bg = cx.theme().list_active;
+        let hover_bg = cx.theme().list_hover;
+        let sel_bg = cx.theme().list_active;
+        let sel_bar = cx.theme().ring;
         let ok = Hsla::from(rgba(0x4ade80ff));
         let warn = Hsla::from(rgba(0xfbbf24ff));
         let danger = Hsla::from(rgba(0xf87171ff));
         let info = Hsla::from(rgba(0x60a5faff));
         let violet = Hsla::from(rgba(0xc084fcff));
 
+        // Flatten navigable rows for ArrowUp / ArrowDown / ArrowLeft / ArrowRight / Enter
+        #[derive(Clone)]
+        enum NavRow {
+            Conn(String),
+            Branch(String),
+            Table { conn_id: String, schema: String, name: String },
+        }
+        let mut nav_rows: Vec<(String, NavRow)> = Vec::new();
+        for conn in &connections {
+            let cid = &conn.id;
+            let conn_matches = q.is_empty() || conn.name.to_ascii_lowercase().contains(&q);
+            let inf = schema_cache.get(cid);
+            if !conn_matches && !inf.map(|x| x.tables.iter().any(|t| t.name.to_ascii_lowercase().contains(&q)) || x.views.iter().any(|v| v.name.to_ascii_lowercase().contains(&q))).unwrap_or(false) {
+                continue;
+            }
+            let ckey = format!("conn:{cid}");
+            nav_rows.push((ckey.clone(), NavRow::Conn(cid.clone())));
+            if self.store.read(cx).is_expanded(&ckey) || !q.is_empty() {
+                let tkey = format!("tables:{cid}");
+                nav_rows.push((tkey.clone(), NavRow::Branch(tkey.clone())));
+                if let Some(info_ref) = inf {
+                    if self.store.read(cx).is_expanded(&tkey) {
+                        for t in &info_ref.tables {
+                            if q.is_empty() || conn_matches || t.name.to_ascii_lowercase().contains(&q) {
+                                nav_rows.push((format!("tbl:{cid}:{}:{}", t.schema, t.name), NavRow::Table { conn_id: cid.clone(), schema: t.schema.clone(), name: t.name.clone() }));
+                            }
+                        }
+                    }
+                    let vkey = format!("views:{cid}");
+                    nav_rows.push((vkey.clone(), NavRow::Branch(vkey.clone())));
+                    if self.store.read(cx).is_expanded(&vkey) {
+                        for v in &info_ref.views {
+                            if q.is_empty() || conn_matches || v.name.to_ascii_lowercase().contains(&q) {
+                                nav_rows.push((format!("vw:{cid}:{}:{}", v.schema, v.name), NavRow::Table { conn_id: cid.clone(), schema: v.schema.clone(), name: v.name.clone() }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         v_flex()
+            .id("sb-db-nav")
+            .track_focus(&self.focus_handle)
             .flex_1()
             .min_h_0()
-            .child(div().p_2().child(Input::new(&self.db_filter_input).xsmall()))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, _, cx| {
+                let key = ev.keystroke.key.as_str();
+                if nav_rows.is_empty() { return; }
+                let cur_key = this.store.read(cx).selected_tree_key.clone();
+                let cur_ix = cur_key.as_deref().and_then(|k| nav_rows.iter().position(|(rk, _)| rk == k)).unwrap_or(0);
+                match key {
+                    "down" => {
+                        let next = (cur_ix + 1).min(nav_rows.len() - 1);
+                        let (nk, nr) = &nav_rows[next];
+                        let nk = nk.clone();
+                        let nr = nr.clone();
+                        this.store.update(cx, |st, _| {
+                            st.selected_tree_key = Some(nk);
+                            if let NavRow::Conn(cid) = nr { st.active_connection_id = Some(cid); }
+                        });
+                        cx.notify();
+                    }
+                    "up" => {
+                        let prev = cur_ix.saturating_sub(1);
+                        let (pk, pr) = &nav_rows[prev];
+                        let pk = pk.clone();
+                        let pr = pr.clone();
+                        this.store.update(cx, |st, _| {
+                            st.selected_tree_key = Some(pk);
+                            if let NavRow::Conn(cid) = pr { st.active_connection_id = Some(cid); }
+                        });
+                        cx.notify();
+                    }
+                    "right" => {
+                        let (rk, _) = &nav_rows[cur_ix];
+                        let rk = rk.clone();
+                        this.store.update(cx, |st, _| { st.expanded_nodes.insert(rk); });
+                        cx.notify();
+                    }
+                    "left" => {
+                        let (rk, _) = &nav_rows[cur_ix];
+                        let rk = rk.clone();
+                        this.store.update(cx, |st, _| { st.expanded_nodes.remove(&rk); });
+                        cx.notify();
+                    }
+                    "enter" => {
+                        match nav_rows[cur_ix].1.clone() {
+                            NavRow::Table { conn_id, schema, name } => {
+                                cx.emit(WorkbenchActionEvent::OpenTable { conn_id, schema, table: name });
+                            }
+                            NavRow::Conn(cid) => {
+                                let res = this.store.update(cx, |st, cx| { let r = st.connect_session(&cid); cx.notify(); r });
+                                if let Ok(n) = res { cx.emit(WorkbenchActionEvent::StatusMessage(format!("Connected ({n} objects)"))); }
+                                cx.emit(WorkbenchActionEvent::LogsUpdated);
+                            }
+                            NavRow::Branch(bk) => {
+                                this.store.update(cx, |st, _| st.toggle_node(bk));
+                                cx.notify();
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }))
+            .child(div().p_2().border_b_1().border_color(border).child(Input::new(&self.db_filter_input).with_size(ctrl_sz)))
             .child(
                 v_flex()
                     .flex_1()
                     .id("sb-db-tree-scroll")
                     .overflow_y_scroll()
                     .px_1p5()
-                    .pb_3()
+                    .py_1p5()
                     .gap_1()
                     .when(connections.is_empty(), |el| {
                         el.child(div().p_3().text_xs().text_color(muted).child(empty_msg))
@@ -532,35 +648,36 @@ impl PrimarySideBarPanel {
                         let paused_n = self.store.read(cx).paused_session_count(&cid);
                         let dot_color = if active_n > 0 { ok } else if paused_n > 0 { warn } else { muted };
                         let conn_key = format!("conn:{cid}");
+                        let conn_selected = selected_key.as_deref() == Some(conn_key.as_str()) || (selected_key.is_none() && is_active);
                         let conn_open = self.store.read(cx).is_expanded(&conn_key) || !q.is_empty();
 
                         let cid_tog = cid.clone();
                         let cid_play = cid.clone();
                         let cid_pause = cid.clone();
                         let cid_stop = cid.clone();
+                        let ckey_sel = conn_key.clone();
 
                         Some(v_flex()
                             .gap_0p5()
-                            .p_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(if is_active { Hsla::from(rgba(0x2563eb66)) } else { Hsla::from(rgba(0x00000000)) })
-                            .bg(if is_active { Hsla::from(rgba(0x2563eb14)) } else { Hsla::from(rgba(0x00000000)) })
-                            // Connection Header Row with live Play / Pause / Close controls!
+                            // Only the header ROW gets the selected highlight — never the entire expanded tree!
                             .child(
                                 h_flex()
                                     .id(SharedString::from(format!("db-conn-row-{cid}")))
-                                    .px_1()
-                                    .py_1()
+                                    .relative()
+                                    .h(row_h)
+                                    .px_2()
                                     .gap_1p5()
-                                    .rounded_sm()
+                                    .rounded_md()
                                     .items_center()
                                     .cursor_pointer()
+                                    .when(conn_selected, |el| el.bg(sel_bg).child(div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(2.5)).bg(sel_bar).rounded_r_sm()))
                                     .hover(|s| s.bg(hover_bg))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let id = cid_tog.clone();
+                                        let sk = ckey_sel.clone();
                                         this.store.update(cx, |st, cx| {
                                             st.active_connection_id = Some(id.clone());
+                                            st.selected_tree_key = Some(sk);
                                             st.toggle_node(format!("conn:{id}"));
                                             cx.notify();
                                         });
@@ -571,19 +688,19 @@ impl PrimarySideBarPanel {
                                     .child(div().px_1().py_0p5().rounded_sm().bg(tag_bg).text_xs().font_weight(FontWeight::BOLD).text_color(tag_fg).child(tag))
                                     .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(fg).truncate().flex_1().child(conn.name.clone()))
                                     .child(
-                                        div().px_1().py_0p5().rounded_sm()
+                                        div().px_1p5().py_0p5().rounded_sm()
                                             .bg(if active_n > 0 { Hsla::from(rgba(0x4ade8022)) } else if paused_n > 0 { Hsla::from(rgba(0xfbbf2422)) } else { Hsla::from(rgba(0x8d90a022)) })
                                             .text_xs().text_color(dot_color)
                                             .child(if active_n == 0 && paused_n > 0 { format!("{paused_n}P") } else { format!("{active_n}") }),
                                     ),
                             )
-                            // Connection toolbar: Play / Pause / Stop / SQL / Refresh
+                            // Connection toolbar: Play / Pause / Stop
                             .child(
-                                h_flex().pl_5().pr_1().pb_0p5().gap_1().items_center().justify_between()
+                                h_flex().pl_6().pr_1().py_0p5().gap_1().items_center().justify_between()
                                     .child(div().text_xs().text_color(muted).child(if active_n > 0 { format!("{active_n} conn active") } else if paused_n > 0 { format!("{paused_n} paused") } else { "disconnected".into() }))
                                     .child(
-                                        h_flex().gap_0p5()
-                                            .child(Button::new(SharedString::from(format!("db-play-{cid}"))).icon(LucideIcon::Play).tooltip("Connect / Resume session").ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                                        h_flex().gap_1()
+                                            .child(Button::new(SharedString::from(format!("db-play-{cid}"))).icon(LucideIcon::Play).tooltip("Connect / Resume session").ghost().with_size(ctrl_sz).on_click(cx.listener(move |this, _, _, cx| {
                                                 let id = cid_play.clone();
                                                 let res = this.store.update(cx, |st, cx| { let r = st.connect_session(&id); cx.notify(); r });
                                                 match res {
@@ -592,13 +709,13 @@ impl PrimarySideBarPanel {
                                                 }
                                                 cx.emit(WorkbenchActionEvent::LogsUpdated);
                                             })))
-                                            .child(Button::new(SharedString::from(format!("db-pause-{cid}"))).icon(LucideIcon::Pause).tooltip("Pause active sessions").ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                                            .child(Button::new(SharedString::from(format!("db-pause-{cid}"))).icon(LucideIcon::Pause).tooltip("Pause active sessions").ghost().with_size(ctrl_sz).on_click(cx.listener(move |this, _, _, cx| {
                                                 let id = cid_pause.clone();
                                                 this.store.update(cx, |st, cx| { st.pause_conn(&id); cx.notify(); });
                                                 cx.emit(WorkbenchActionEvent::StatusMessage("Session paused".into()));
                                                 cx.emit(WorkbenchActionEvent::LogsUpdated);
                                             })))
-                                            .child(Button::new(SharedString::from(format!("db-stop-{cid}"))).icon(LucideIcon::Square).tooltip("Close all connections for this DB").ghost().xsmall().on_click(cx.listener(move |this, _, _, cx| {
+                                            .child(Button::new(SharedString::from(format!("db-stop-{cid}"))).icon(LucideIcon::Square).tooltip("Close all connections for this DB").ghost().with_size(ctrl_sz).on_click(cx.listener(move |this, _, _, cx| {
                                                 let id = cid_stop.clone();
                                                 this.store.update(cx, |st, cx| { st.disconnect_conn(&id); cx.notify(); });
                                                 cx.emit(WorkbenchActionEvent::StatusMessage("Closed database connections".into()));
@@ -638,6 +755,8 @@ impl PrimarySideBarPanel {
                                                 let tname = tbl.name.clone();
                                                 let tschema = tbl.schema.clone();
                                                 let tkey = format!("tbl:{cid}:{tschema}:{tname}");
+                                                let tbl_sel = selected_key.as_deref() == Some(tkey.as_str());
+                                                let tkey_sel = tkey.clone();
                                                 let topen = self.store.read(cx).is_expanded(&tkey);
                                                 let cid_open = cid.clone();
                                                 let t_open_name = tname.clone();
@@ -651,9 +770,18 @@ impl PrimarySideBarPanel {
                                                     .child(
                                                         h_flex()
                                                             .id(SharedString::from(format!("tr-t-{cid}-{tname}")))
-                                                            .px_1().py_0p5().gap_1p5().rounded_sm().items_center().justify_between().cursor_pointer()
+                                                            .relative()
+                                                            .h(row_h)
+                                                            .px_1p5().gap_1p5().rounded_sm().items_center().justify_between().cursor_pointer()
+                                                            .when(tbl_sel, |el| el.bg(sel_bg).child(div().absolute().left_0().top(px(3.)).bottom(px(3.)).w(px(2.)).bg(sel_bar).rounded_r_sm()))
                                                             .hover(|s| s.bg(hover_bg))
-                                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                let sk = tkey_sel.clone();
+                                                                let oc = cid_open.clone();
+                                                                this.store.update(cx, |st, _| {
+                                                                    st.active_connection_id = Some(oc);
+                                                                    st.selected_tree_key = Some(sk);
+                                                                });
                                                                 cx.emit(WorkbenchActionEvent::OpenTable { conn_id: cid_open.clone(), schema: t_open_schema.clone(), table: t_open_name.clone() });
                                                             }))
                                                             .child(
@@ -825,8 +953,9 @@ impl PrimarySideBarPanel {
             .map(|p| p.manifest.clone())
             .collect();
 
+        let ctrl_sz = control_size(self.store.read(cx).prefs.density);
         let action_bar = h_flex()
-            .px_2().py_1p5().gap_1().flex_wrap().border_b_1().border_color(border)
+            .px_2().py_1p5().gap_1p5().flex_wrap().border_b_1().border_color(border)
             .children(view.actions.into_iter().map(|act| {
                 let cmd_id = act.command_id.clone();
                 let (handler, target) = self
@@ -844,7 +973,7 @@ impl PrimarySideBarPanel {
                     .label(act.label)
                     .tooltip(act.tooltip)
                     .ghost()
-                    .xsmall()
+                    .with_size(ctrl_sz)
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(WorkbenchActionEvent::RunCommand { handler: handler.clone(), target: target.clone(), owner_id: own.clone() });
                     }))
@@ -886,6 +1015,8 @@ impl PrimarySideBarPanel {
                 .into_any_element(),
         };
 
+        let drv_open = self.store.read(cx).drivers_expanded;
+        let row_h = px(row_height_px(self.store.read(cx).prefs.density));
         v_flex()
             .flex_1()
             .min_h_0()
@@ -893,28 +1024,43 @@ impl PrimarySideBarPanel {
             .child(body)
             .child(
                 v_flex()
-                    .p_2()
+                    .border_t_1()
+                    .border_color(border)
+                    .px_2()
+                    .py_1p5()
                     .gap_1()
-                    .bg(cx.theme().background)
                     .child(
                         h_flex().justify_between().items_center()
-                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child(format!("DRIVERS ({})", attached_drivers.len())))
-                            .child(Button::new("sb-drv-more").icon(LucideIcon::Plus).tooltip("Browse drivers").ghost().xsmall().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".into()))))),
+                            .child(
+                                h_flex().id("sb-drv-toggle").gap_1().items_center().cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.update(cx, |st, _| st.drivers_expanded = !st.drivers_expanded);
+                                        cx.notify();
+                                    }))
+                                    .child(Icon::new(if drv_open { LucideIcon::ChevronDown } else { LucideIcon::ChevronRight }).xsmall().text_color(muted))
+                                    .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child(format!("DRIVERS ({})", attached_drivers.len()))),
+                            )
+                            .child(Button::new("sb-drv-more").icon(LucideIcon::Plus).tooltip("Browse drivers").ghost().with_size(ctrl_sz).on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".into()))))),
                     )
-                    .when(attached_drivers.is_empty(), |el| el.child(div().text_xs().text_color(muted).child("None attached yet.")))
-                    .children(attached_drivers.into_iter().map(|dm| {
-                        let dm_id = dm.id.clone();
-                        let dm_icon = resolve_icon(dm.display_icon());
-                        let dm_name = dm.name.clone();
-                        let (tfg, _) = package_tint(dm.kind, &dm.id);
-                        h_flex()
-                            .id(SharedString::from(format!("sb-att-{dm_id}")))
-                            .px_1p5().py_0p5().gap_1p5().rounded_sm().items_center().cursor_pointer()
-                            .hover(|s| s.bg(hover_bg))
-                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenPackageDetail(dm.clone()))))
-                            .child(Icon::new(dm_icon).xsmall().text_color(tfg))
-                            .child(div().text_xs().text_color(fg).truncate().child(dm_name))
-                    })),
+                    .when(drv_open && attached_drivers.is_empty(), |el| el.child(div().text_xs().text_color(muted).child("None attached yet.")))
+                    .when(drv_open, |el| {
+                        el.child(
+                            v_flex().id("sb-drv-scroll").max_h(px(210.)).overflow_y_scroll().gap_0p5().children(attached_drivers.into_iter().map(|dm| {
+                                let dm_id = dm.id.clone();
+                                let dm_icon = resolve_icon(dm.display_icon());
+                                let dm_name = dm.name.clone();
+                                let (tfg, _) = package_tint(dm.kind, &dm.id);
+                                h_flex()
+                                    .id(SharedString::from(format!("sb-att-{dm_id}")))
+                                    .h(row_h)
+                                    .px_2().gap_2().rounded_sm().items_center().cursor_pointer()
+                                    .hover(|s| s.bg(hover_bg))
+                                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenPackageDetail(dm.clone()))))
+                                    .child(Icon::new(dm_icon).small().text_color(tfg))
+                                    .child(div().text_xs().text_color(fg).truncate().child(dm_name))
+                            })),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -967,6 +1113,8 @@ impl Panel for PrimarySideBarPanel {
         tab_title_with_icon(icon, label)
     }
     fn zoom_control(&self, _: &App) -> Option<PanelControl> { Some(PanelControl::Toolbar) }
+    fn inner_padding(&self, _: &App) -> bool { false }
+    fn title_bar(&self, _: &App) -> bool { false }
 }
 
 impl Render for PrimarySideBarPanel {
@@ -975,6 +1123,7 @@ impl Render for PrimarySideBarPanel {
             let st = self.store.read(cx);
             (st.focused_pane == "left", st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode)
         };
+        let (hdr_icon, hdr_label) = self.header_title(cx);
         let border = if focused && ring_px > 0.0 { cx.theme().ring } else { cx.theme().border };
         let content = match self.active_container.as_str() {
             "explorer" => self.render_explorer(cx),
@@ -984,7 +1133,7 @@ impl Render for PrimarySideBarPanel {
         };
         div()
             .size_full()
-            .when(gapped, |el| el.p(px(gap_px * 0.5)))
+            .when(gapped, |el| el.py(px(gap_px * 0.5)).pr(px(gap_px * 0.5)))
             .bg(cx.theme().background)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.store.update(cx, |st, _| st.focused_pane = "left".to_string());
@@ -994,10 +1143,22 @@ impl Render for PrimarySideBarPanel {
                 v_flex()
                     .size_full()
                     .bg(cx.theme().sidebar)
-                    .rounded(px(radius))
+                    .when(gapped, |el| el.rounded_r(px(radius)))
                     .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
                     .border_color(border)
                     .overflow_hidden()
+                    .child(
+                        h_flex()
+                            .h(px(36.))
+                            .px_3()
+                            .gap_2()
+                            .items_center()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().tab_bar)
+                            .child(Icon::new(hdr_icon).small().text_color(cx.theme().muted_foreground))
+                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().foreground).child(hdr_label)),
+                    )
                     .child(content),
             )
     }

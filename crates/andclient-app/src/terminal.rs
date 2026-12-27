@@ -1,7 +1,7 @@
 //! Real interactive integrated terminal panel executing host shell commands with persistent cwd.
 
 use crate::panels::{WorkbenchActionEvent, tab_title_with_icon};
-use crate::state::WorkbenchStore;
+use crate::state::{WorkbenchStore, control_size};
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::base::dock::{Panel as BasePanel, PanelEvent};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -170,11 +170,12 @@ impl Panel for TerminalPanel {
         tab_title_with_icon(LucideIcon::Terminal, "Terminal")
     }
     fn zoom_control(&self, _: &App) -> Option<PanelControl> { Some(PanelControl::Toolbar) }
+    fn inner_padding(&self, _: &App) -> bool { false }
 }
 
 impl Render for TerminalPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (focused, radius, ring_px, gap_px, gapped) = {
+        let (focused, radius, ring_px, gap_px, gapped, density) = {
             let st = self.store.read(cx);
             (
                 st.focused_pane == "bottom",
@@ -182,8 +183,10 @@ impl Render for TerminalPanel {
                 st.prefs.focus_ring_px,
                 st.prefs.dock_gap_px,
                 st.prefs.gapped_mode,
+                st.prefs.density,
             )
         };
+        let ctrl_sz = control_size(density);
         let border = if focused && ring_px > 0.0 { cx.theme().ring } else { cx.theme().border };
         let ok = cx.theme().success;
         let danger = cx.theme().danger;
@@ -238,38 +241,38 @@ impl Render for TerminalPanel {
                             .child(
                                 h_flex()
                                     .gap_1()
-                                    .child(Button::new("trm-pwd").label("pwd").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| {
+                                    .child(Button::new("trm-pwd").label("pwd").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| {
                                         this.cmd_input.update(cx, |i, cx| i.set_value("pwd", window, cx));
                                         this.run_current_command(window, cx);
                                     })))
-                                    .child(Button::new("trm-copy").icon(LucideIcon::Copy).tooltip("Copy terminal output").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| {
+                                    .child(Button::new("trm-copy").icon(LucideIcon::Copy).tooltip("Copy terminal output").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
                                         cx.write_to_clipboard(ClipboardItem::new_string(this.transcript.clone()));
                                     })))
-                                    .child(Button::new("trm-clear").icon(LucideIcon::Trash).tooltip("Clear terminal").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| {
+                                    .child(Button::new("trm-clear").icon(LucideIcon::Trash).tooltip("Clear terminal").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| {
                                         this.transcript.clear();
                                         this.output_editor.update(cx, |ed, cx| ed.set_value("", window, cx));
                                         cx.notify();
                                     }))),
                             ),
                     )
-                    .child(div().flex_1().min_h_0().child(Editor::new(&self.output_editor).readonly(true).bordered(false)))
+                    .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.output_editor).size_full().readonly(true).bordered(false)))
                     .child(
                         h_flex()
-                            .px_2()
-                            .py_1p5()
+                            .px_3()
+                            .py_2()
                             .gap_2()
                             .border_t_1()
                             .border_color(cx.theme().border)
                             .bg(cx.theme().tab_bar)
                             .items_center()
-                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(Hsla::from(rgba(0x4ade80ff))).child("$"))
-                            .child(div().flex_1().child(Input::new(&self.cmd_input).xsmall()))
+                            .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(Hsla::from(rgba(0x4ade80ff))).child("$"))
+                            .child(div().flex_1().min_w(px(180.)).child(Input::new(&self.cmd_input).with_size(ctrl_sz)))
                             .child(
                                 Button::new("trm-run")
                                     .icon(LucideIcon::Play)
                                     .label("Run")
                                     .primary()
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .on_click(cx.listener(|this, _, window, cx| this.run_current_command(window, cx))),
                             ),
                     ),

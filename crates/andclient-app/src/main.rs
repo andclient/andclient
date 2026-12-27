@@ -15,6 +15,7 @@ use andclient_core::{
 };
 use detail_panels::{ExtensionWorkbenchPanel, PackageDetailPanel, SettingsPanel};
 use gpui_kit::assets::{AllAssets, IconName as LucideIcon};
+use gpui_kit::base::dock::PanelId;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{
     ClosePanel, DockArea, DockLayout, DockPlacement, DockSkin, PanelStyle, ToggleZoom, panel_handle,
@@ -32,7 +33,11 @@ use panels::{
     TableBrowserPanel, WelcomePanel, WorkbenchActionEvent,
 };
 use sidebar::PrimarySideBarPanel;
-use state::{DependencyDenial, InstallOutcome, WorkbenchStore, apply_cobalt_volcano_theme, parse_hex_color};
+use state::{
+    DependencyDenial, InstallOutcome, WorkbenchStore, apply_cobalt_volcano_theme, control_size,
+    parse_hex_color, sync_theme_tokens,
+};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use terminal::TerminalPanel;
 
@@ -42,6 +47,10 @@ actions!(
         OpenPalette,
         OpenNewConnection,
         OpenNewTerminal,
+        OpenSettings,
+        NextTab,
+        PrevTab,
+        CancelOverlay,
         ToggleLeftDock,
         ToggleBottomDock,
         ToggleRightDock,
@@ -60,10 +69,13 @@ struct WorkbenchShell {
     problems_panel: Entity<ProblemsPanel>,
     _terminal_panel: Entity<TerminalPanel>,
     active_rail: String,
+    open_tabs: BTreeMap<String, PanelId>,
+    center_cycle_ix: usize,
     // Overlays / Popovers
     palette_open: bool,
     palette_input: Entity<InputState>,
     palette_query: String,
+    palette_selected_ix: usize,
     customize_open: bool,
     menu_open: bool,
     gear_open: bool,
@@ -101,9 +113,10 @@ impl WorkbenchShell {
             Self::apply_palette_tokens(&pal, cx);
         }
 
-        let (dock_area, skin) = DockSkin::dock_area("andclient-workbench-v3", Some(3), window, cx);
+        let (dock_area, skin) = DockSkin::dock_area("andclient-workbench-v4", Some(4), window, cx);
         skin.set_tab_variant(if volcano { TabVariant::Folder } else { TabVariant::Tab }, cx);
-        skin.set_panel_style(PanelStyle::TabBar, cx);
+        // Auto shows clean headers for single-panel sidebars/submenus and tabs only when multiple panels share a group.
+        skin.set_panel_style(PanelStyle::Auto, cx);
         skin.set_close_button_visible(true, cx);
         skin.set_split_divider_line_visible(!gapped, cx);
 
@@ -228,9 +241,12 @@ impl WorkbenchShell {
             problems_panel,
             _terminal_panel: terminal_panel,
             active_rail: initial_rail,
+            open_tabs: BTreeMap::new(),
+            center_cycle_ix: 0,
             palette_open: false,
             palette_input,
             palette_query: String::new(),
+            palette_selected_ix: 0,
             customize_open: false,
             menu_open: false,
             gear_open: false,
@@ -271,6 +287,7 @@ impl WorkbenchShell {
         if let Some(c) = parse_hex_color(&pal.warning) { colors.warning = c; }
         if let Some(c) = parse_hex_color(&pal.danger) { colors.danger = c; }
         if let Some(c) = parse_hex_color(&pal.info) { colors.info = c; }
+        sync_theme_tokens(cx);
     }
 
     fn sync_visual_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -331,11 +348,12 @@ impl WorkbenchShell {
         if !bottom_open {
             self.dock_area.update(cx, |dock, cx| dock.toggle_dock(DockPlacement::Bottom, window, cx));
         }
-        // Spawn a fresh interactive terminal tab inside center or focus bottom terminal
+        // Spawn a fresh interactive terminal tab inside bottom dock with its proper title & icon
         let term = cx.new(|cx| TerminalPanel::new(self.store.clone(), window, cx));
         self._subs.push(cx.subscribe_in(&term, window, Self::on_panel_event));
+        let handle = panel_handle(term);
         self.dock_area.update(cx, |dock, cx| {
-            dock.add_panel(term, DockPlacement::Bottom, None, window, cx);
+            dock.add_panel_view(handle, DockPlacement::Bottom, None, window, cx);
         });
         self.store.update(cx, |st, _| st.focused_pane = "bottom".into());
         self.toast_msg = "Opened Terminal session".into();
@@ -530,10 +548,60 @@ impl WorkbenchShell {
         cx.notify();
     }
 
+    fn focus_existing_center_tab(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(&pid) = self.open_tabs.get(key) else {
+            return false;
+        };
+        let exists = self
+            .dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .and_then(|t| t.find_panel_node(pid))
+            .is_some();
+        if exists {
+            self.dock_area.update(cx, |dock, cx| dock.select_panel(pid, window, cx));
+            self.store.update(cx, |st, _| st.focused_pane = "center".into());
+            cx.notify();
+            true
+        } else {
+            self.open_tabs.remove(key);
+            false
+        }
+    }
+
+    fn cycle_center_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let ids: Vec<PanelId> = self
+            .dock_area
+            .read(cx)
+            .layout(DockPlacement::Center)
+            .map(|t| t.panels().collect())
+            .unwrap_or_default();
+        if ids.is_empty() {
+            return;
+        }
+        let next = if forward {
+            (self.center_cycle_ix + 1) % ids.len()
+        } else {
+            (self.center_cycle_ix + ids.len() - 1) % ids.len()
+        };
+        self.center_cycle_ix = next;
+        let pid = ids[next];
+        self.dock_area.update(cx, |dock, cx| dock.select_panel(pid, window, cx));
+        cx.notify();
+    }
+
     fn open_table_tab(&mut self, conn_id: String, schema: String, table: String, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_key = format!("table:{conn_id}:{schema}:{table}");
+        if self.focus_existing_center_tab(&tab_key, window, cx) {
+            self.toast_msg = format!("Focused {table}");
+            return;
+        }
         let panel = cx.new(|cx| TableBrowserPanel::new(self.store.clone(), conn_id, schema, table.clone(), window, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
-        self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
+        let handle = panel_handle(panel);
+        let pid = handle.panel_id(cx);
+        self.open_tabs.insert(tab_key, pid);
+        self.dock_area.update(cx, |dock, cx| dock.add_panel_view(handle, DockPlacement::Center, None, window, cx));
         self.store.update(cx, |st, _| st.focused_pane = "center".into());
         self.toast_msg = format!("Opened {table}");
         cx.notify();
@@ -542,46 +610,71 @@ impl WorkbenchShell {
     fn open_sql_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let panel = cx.new(|cx| SqlConsolePanel::new(self.store.clone(), window, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
-        self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
+        let handle = panel_handle(panel);
+        self.dock_area.update(cx, |dock, cx| dock.add_panel_view(handle, DockPlacement::Center, None, window, cx));
         self.store.update(cx, |st, _| st.focused_pane = "center".into());
         cx.notify();
     }
 
     fn open_api_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_existing_center_tab("api-client", window, cx) { return; }
         let panel = cx.new(|cx| ApiClientPanel::new(self.store.clone(), window, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
-        self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
+        let handle = panel_handle(panel);
+        let pid = handle.panel_id(cx);
+        self.open_tabs.insert("api-client".into(), pid);
+        self.dock_area.update(cx, |dock, cx| dock.add_panel_view(handle, DockPlacement::Center, None, window, cx));
         self.store.update(cx, |st, _| st.focused_pane = "center".into());
         cx.notify();
     }
 
     fn open_mcp_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_existing_center_tab("mcp-server", window, cx) { return; }
         let panel = cx.new(|cx| McpPanel::new(self.store.clone(), "center", window, cx));
-        self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
+        let handle = panel_handle(panel);
+        let pid = handle.panel_id(cx);
+        self.open_tabs.insert("mcp-server".into(), pid);
+        self.dock_area.update(cx, |dock, cx| dock.add_panel_view(handle, DockPlacement::Center, None, window, cx));
         self.store.update(cx, |st, _| st.focused_pane = "center".into());
         cx.notify();
     }
 
     fn open_package_detail_tab(&mut self, manifest: PackageManifest, just_installed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_key = format!("pkg:{}", manifest.id);
+        if !just_installed && self.focus_existing_center_tab(&tab_key, window, cx) {
+            return;
+        }
         let panel = cx.new(|cx| PackageDetailPanel::new(self.store.clone(), manifest, just_installed, window, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
-        self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
+        let handle = panel_handle(panel);
+        let pid = handle.panel_id(cx);
+        self.open_tabs.insert(tab_key, pid);
+        self.dock_area.update(cx, |dock, cx| dock.add_panel_view(handle, DockPlacement::Center, None, window, cx));
         self.store.update(cx, |st, _| st.focused_pane = "center".into());
         cx.notify();
     }
 
     fn open_ext_workbench_tab(&mut self, manifest: PackageManifest, window: &mut Window, cx: &mut Context<Self>) {
+        let tab_key = format!("wb:{}", manifest.id);
+        if self.focus_existing_center_tab(&tab_key, window, cx) { return; }
         let panel = cx.new(|cx| ExtensionWorkbenchPanel::new(self.store.clone(), manifest, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
-        self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
+        let handle = panel_handle(panel);
+        let pid = handle.panel_id(cx);
+        self.open_tabs.insert(tab_key, pid);
+        self.dock_area.update(cx, |dock, cx| dock.add_panel_view(handle, DockPlacement::Center, None, window, cx));
         cx.notify();
     }
 
     fn open_settings_tab(&mut self, section: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popovers();
+        if section.is_none() && self.focus_existing_center_tab("settings", window, cx) { return; }
         let panel = cx.new(|cx| SettingsPanel::new(self.store.clone(), section, cx));
         self._subs.push(cx.subscribe_in(&panel, window, Self::on_panel_event));
-        self.dock_area.update(cx, |dock, cx| dock.add_panel(panel, DockPlacement::Center, None, window, cx));
+        let handle = panel_handle(panel);
+        let pid = handle.panel_id(cx);
+        self.open_tabs.insert("settings".into(), pid);
+        self.dock_area.update(cx, |dock, cx| dock.add_panel_view(handle, DockPlacement::Center, None, window, cx));
         self.store.update(cx, |st, _| st.focused_pane = "center".into());
         cx.notify();
     }
@@ -803,20 +896,17 @@ impl WorkbenchShell {
                         .child(Switch::new("cu-right").checked(right_open).label("Secondary Inspector").on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Right, window, cx))))
                         .child(Switch::new("cu-stat").checked(prefs.show_status_bar).label("Status Bar").on_click(cx.listener(|this, c, _, cx| { this.store.update(cx, |st, _| { st.prefs.show_status_bar = *c; st.save_prefs(); }); cx.notify(); }))))
                     .child(v_flex().gap_1p5()
-                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().muted_foreground).child("CARDS, GAPS & VOLCANO TABS"))
-                        .child(Switch::new("cu-gap-on").checked(prefs.gapped_mode).label("Floating gapped cards").on_click(cx.listener(|this, c, window, cx| { this.store.update(cx, |st, _| { st.prefs.gapped_mode = *c; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
-                        .child(Switch::new("cu-ngap-on").checked(prefs.nested_gapped_mode).label("Nested split gaps").on_click(cx.listener(|this, c, window, cx| { this.store.update(cx, |st, _| { st.prefs.nested_gapped_mode = *c; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
+                        .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().muted_foreground).child("PANEL GAPS, ROUNDING & VOLCANO TABS"))
+                        .child(Switch::new("cu-gap-on").checked(prefs.gapped_mode).label("Outer panel gaps").on_click(cx.listener(|this, c, window, cx| { this.store.update(cx, |st, _| { st.prefs.gapped_mode = *c; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
                         .child(Switch::new("cu-volc").checked(prefs.volcano_tabs).label("Curved volcano active tabs").on_click(cx.listener(|this, c, window, cx| { this.store.update(cx, |st, _| { st.prefs.volcano_tabs = *c; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
-                        .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Gap:"))
-                            .children([0.0f32, 2.0, 4.0, 6.0, 8.0].into_iter().map(|g| Button::new(SharedString::from(format!("cug-{g}"))).label(format!("{g:.0}")).xsmall().when((prefs.dock_gap_px - g).abs() < 0.1, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.dock_gap_px = g; st.prefs.gapped_mode = g > 0.0; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))
-                        .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Nested Gap:"))
-                            .children([0.0f32, 2.0, 3.0, 4.0, 6.0].into_iter().map(|g| Button::new(SharedString::from(format!("cung-{g}"))).label(format!("{g:.0}")).xsmall().when((prefs.dock_nested_gap_px - g).abs() < 0.1, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.dock_nested_gap_px = g; st.prefs.nested_gapped_mode = g > 0.0; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))
-                        .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Radius:"))
-                            .children([0.0f32, 4.0, 6.0, 8.0, 12.0].into_iter().map(|r| Button::new(SharedString::from(format!("cur-{r}"))).label(format!("{r:.0}")).xsmall().when((prefs.radius_px - r).abs() < 0.1, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.radius_px = r; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))
+                        .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Panel Gap:"))
+                            .children([0.0f32, 2.0, 4.0, 6.0, 8.0].into_iter().map(|g| Button::new(SharedString::from(format!("cug-{g}"))).label(format!("{g:.0}")).small().when((prefs.dock_gap_px - g).abs() < 0.1, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.dock_gap_px = g; st.prefs.gapped_mode = g > 0.0; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))
+                        .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Rounding (panels + tabs):"))
+                            .children([0.0f32, 4.0, 6.0, 8.0, 12.0, 16.0].into_iter().map(|r| Button::new(SharedString::from(format!("cur-{r}"))).label(format!("{r:.0}")).small().when((prefs.radius_px - r).abs() < 0.1, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.radius_px = r; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))
                         .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Focus Ring:"))
-                            .children([0.0f32, 1.0, 1.5, 2.0].into_iter().map(|w| Button::new(SharedString::from(format!("cuw-{w}"))).label(format!("{w}")).xsmall().when((prefs.focus_ring_px - w).abs() < 0.1, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.focus_ring_px = w; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))
+                            .children([0.0f32, 1.0, 1.5, 2.0].into_iter().map(|w| Button::new(SharedString::from(format!("cuw-{w}"))).label(format!("{w}")).small().when((prefs.focus_ring_px - w).abs() < 0.1, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.focus_ring_px = w; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))
                         .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Density:"))
-                            .children([DensityPreset::Compact, DensityPreset::Normal, DensityPreset::Relaxed].into_iter().map(|d| Button::new(SharedString::from(format!("cud-{d:?}"))).label(format!("{d:?}")).xsmall().when(prefs.density == d, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.density = d; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))),
+                            .children([DensityPreset::Compact, DensityPreset::Normal, DensityPreset::Relaxed].into_iter().map(|d| Button::new(SharedString::from(format!("cud-{d:?}"))).label(format!("{d:?}")).small().when(prefs.density == d, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.density = d; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))),
             )
     }
 
@@ -844,20 +934,56 @@ impl WorkbenchShell {
             ));
         }
         let hits: Vec<_> = entries.into_iter().filter(|(_, label, ..)| q.is_empty() || label.to_ascii_lowercase().contains(&q)).take(14).collect();
+        let hit_len = hits.len();
+        let sel_ix = if hit_len == 0 { 0 } else { self.palette_selected_ix.min(hit_len - 1) };
+        let hits_for_key: Vec<(String, String, String)> = hits.iter().map(|(_, _, _, _, h, t, o)| (h.clone(), t.clone(), o.clone())).collect();
 
         div()
-            .id("palette-backdrop").absolute().inset_0().bg(hsla(0., 0., 0., 0.48)).flex().justify_center().pt(px(56.))
+            .id("palette-backdrop").absolute().inset_0().bg(hsla(0., 0., 0., 0.50)).flex().justify_center().pt(px(64.))
             .on_click(cx.listener(|this, _, _, cx| { this.palette_open = false; cx.notify(); }))
+            .on_key_down(cx.listener(move |this, ev: &KeyDownEvent, window, cx| {
+                match ev.keystroke.key.as_str() {
+                    "down" if hit_len > 0 => {
+                        this.palette_selected_ix = (this.palette_selected_ix + 1) % hit_len;
+                        cx.notify();
+                    }
+                    "up" if hit_len > 0 => {
+                        this.palette_selected_ix = (this.palette_selected_ix + hit_len - 1) % hit_len;
+                        cx.notify();
+                    }
+                    "escape" => {
+                        this.palette_open = false;
+                        cx.notify();
+                    }
+                    "enter" if !hits_for_key.is_empty() => {
+                        let (handler, target, owner) = hits_for_key[sel_ix].clone();
+                        this.palette_open = false;
+                        match handler.as_str() {
+                            "sidebar" => this.open_sidebar_container(target, window, cx),
+                            "customize" => { this.customize_open = true; }
+                            "toggle-theme" => this.toggle_theme(window, cx),
+                            "dock-left" => this.toggle_dock(DockPlacement::Left, window, cx),
+                            "dock-bottom" => this.toggle_dock(DockPlacement::Bottom, window, cx),
+                            "dock-right" => this.toggle_dock(DockPlacement::Right, window, cx),
+                            other => this.execute_command(other, &target, &owner, window, cx),
+                        }
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }))
             .child(
                 v_flex()
-                    .w(px(580.)).max_h(px(440.)).bg(cx.theme().popover).border_1().border_color(cx.theme().ring).rounded_lg().shadow_lg().overflow_hidden()
+                    .w(px(620.)).max_h(px(480.)).bg(cx.theme().popover).border_1().border_color(cx.theme().ring).rounded_lg().shadow_lg().overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(div().p_2().border_b_1().border_color(cx.theme().border).child(Input::new(&self.palette_input).small()))
+                    .child(div().p_2p5().border_b_1().border_color(cx.theme().border).child(Input::new(&self.palette_input)))
                     .child(
-                        v_flex().p_1().gap_0p5().children(hits.into_iter().map(|(id, label, sc, icon, handler, target, owner)| {
+                        v_flex().p_1p5().gap_0p5().children(hits.into_iter().enumerate().map(|(ix, (id, label, sc, icon, handler, target, owner))| {
+                            let is_sel = ix == sel_ix;
                             h_flex()
                                 .id(SharedString::from(format!("pal-{id}")))
                                 .px_3().py_2().gap_2().rounded_md().items_center().justify_between().cursor_pointer()
+                                .when(is_sel, |el| el.bg(cx.theme().list_active))
                                 .hover(|s| s.bg(cx.theme().list_active))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.palette_open = false;
@@ -933,39 +1059,40 @@ impl WorkbenchShell {
         let selected_engine = self.store.read(cx).registry.find(&self.conn_driver_id).and_then(|p| p.manifest.engine_kind()).unwrap_or(EngineKind::Sqlite);
         let is_sqlite = selected_engine == EngineKind::Sqlite;
         let is_url = matches!(selected_engine, EngineKind::Clickhouse | EngineKind::HttpApi);
+        let ctrl_sz = control_size(self.store.read(cx).prefs.density);
 
         div()
             .id("conn-backdrop").absolute().inset_0().bg(hsla(0., 0., 0., 0.55)).flex().items_center().justify_center()
             .on_click(cx.listener(|this, _, _, cx| { this.conn_modal_open = false; cx.notify(); }))
             .child(
-                v_flex().w(px(560.)).bg(cx.theme().popover).border_1().border_color(cx.theme().border).rounded_lg().shadow_lg().p_5().gap_3()
+                v_flex().w(px(580.)).bg(cx.theme().popover).border_1().border_color(cx.theme().ring).rounded_lg().shadow_lg().p_5().gap_3p5()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(h_flex().justify_between().items_center()
                         .child(div().text_lg().font_weight(FontWeight::BOLD).child("New Connection (Installed Drivers)"))
-                        .child(Button::new("cm-close").icon(LucideIcon::X).ghost().xsmall().on_click(cx.listener(|this, _, _, cx| { this.conn_modal_open = false; cx.notify(); }))))
+                        .child(Button::new("cm-close").icon(LucideIcon::X).ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| { this.conn_modal_open = false; cx.notify(); }))))
                     .child(h_flex().gap_1p5().flex_wrap()
                         .children(installed_drivers.into_iter().map(|dm| {
                             let did = dm.id.clone();
                             let eng = dm.engine_kind().unwrap_or(EngineKind::Sqlite);
-                            Button::new(SharedString::from(format!("cm-drv-{did}"))).icon(resolve_icon(dm.display_icon())).label(dm.name).xsmall().when(self.conn_driver_id == did, |b| b.primary())
+                            Button::new(SharedString::from(format!("cm-drv-{did}"))).icon(resolve_icon(dm.display_icon())).label(dm.name).with_size(ctrl_sz).when(self.conn_driver_id == did, |b| b.primary())
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.conn_driver_id = did.clone();
                                     if let Some(port) = eng.default_port() { this.conn_port_in.update(cx, |i, cx| i.set_value(port.to_string(), window, cx)); }
                                     cx.notify();
                                 }))
                         }))
-                        .child(Button::new("cm-get-more").icon(LucideIcon::Download).label("Get Drivers").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| { this.conn_modal_open = false; this.open_sidebar_container("extensions".into(), window, cx); }))))
-                    .child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Display Name")).child(Input::new(&self.conn_name_in).small()))
-                    .when(is_sqlite, |el| el.child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("SQLite File Path")).child(Input::new(&self.conn_file_in).small())))
-                    .when(is_url, |el| el.child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Endpoint URL")).child(Input::new(&self.conn_url_in).small())))
+                        .child(Button::new("cm-get-more").icon(LucideIcon::Download).label("Get Drivers").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| { this.conn_modal_open = false; this.open_sidebar_container("extensions".into(), window, cx); }))))
+                    .child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Display Name")).child(Input::new(&self.conn_name_in).with_size(ctrl_sz)))
+                    .when(is_sqlite, |el| el.child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("SQLite File Path")).child(Input::new(&self.conn_file_in).with_size(ctrl_sz))))
+                    .when(is_url, |el| el.child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Endpoint URL")).child(Input::new(&self.conn_url_in).with_size(ctrl_sz))))
                     .when(!is_sqlite && !is_url, |el| {
-                        el.child(h_flex().gap_2()
-                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Host")).child(Input::new(&self.conn_host_in).small()))
-                            .child(v_flex().w(px(110.)).gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Port")).child(Input::new(&self.conn_port_in).small())))
-                        .child(h_flex().gap_2()
-                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Database")).child(Input::new(&self.conn_db_in).small()))
-                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Username")).child(Input::new(&self.conn_user_in).small())))
-                        .child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Password")).child(Input::new(&self.conn_pass_in).small()))
+                        el.child(h_flex().gap_2p5()
+                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Host")).child(Input::new(&self.conn_host_in).with_size(ctrl_sz)))
+                            .child(v_flex().w(px(120.)).gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Port")).child(Input::new(&self.conn_port_in).with_size(ctrl_sz))))
+                        .child(h_flex().gap_2p5()
+                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Database")).child(Input::new(&self.conn_db_in).with_size(ctrl_sz)))
+                            .child(v_flex().flex_1().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Username")).child(Input::new(&self.conn_user_in).with_size(ctrl_sz))))
+                        .child(v_flex().gap_1().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Password")).child(Input::new(&self.conn_pass_in).with_size(ctrl_sz)))
                     })
                     .child(h_flex().gap_4()
                         .child(Switch::new("cm-tls").checked(self.conn_tls).label("TLS").on_click(cx.listener(|this, c, _, cx| { this.conn_tls = *c; cx.notify(); })))
@@ -1032,14 +1159,31 @@ impl Render for WorkbenchShell {
         let ok_col = cx.theme().success;
         let danger_col = cx.theme().danger;
         let rss_col = if rss_mb <= 200.0 { ok_col } else { danger_col };
+        let ctrl_sz = control_size(prefs.density);
 
         v_flex()
             .size_full()
             .relative()
             .bg(cx.theme().background)
-            .on_action(cx.listener(|this, _: &OpenPalette, _, cx| { this.close_popovers(); this.palette_open = !this.palette_open; cx.notify(); }))
+            .on_action(cx.listener(|this, _: &OpenPalette, _, cx| {
+                this.close_popovers();
+                this.palette_selected_ix = 0;
+                this.palette_open = !this.palette_open;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &OpenNewConnection, _, cx| this.open_new_conn_modal(None, cx)))
             .on_action(cx.listener(|this, _: &OpenNewTerminal, window, cx| this.open_terminal_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| this.open_settings_tab(None, window, cx)))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| this.cycle_center_tab(true, window, cx)))
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| this.cycle_center_tab(false, window, cx)))
+            .on_action(cx.listener(|this, _: &CancelOverlay, _, cx| {
+                this.close_popovers();
+                this.palette_open = false;
+                this.conn_modal_open = false;
+                this.dep_denial = None;
+                this.uninstall_prompt = None;
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &OpenExtensions, window, cx| this.open_sidebar_container("extensions".into(), window, cx)))
             .on_action(cx.listener(|this, _: &ToggleLeftDock, window, cx| this.toggle_dock(DockPlacement::Left, window, cx)))
             .on_action(cx.listener(|this, _: &ToggleBottomDock, window, cx| this.toggle_dock(DockPlacement::Bottom, window, cx)))
@@ -1048,23 +1192,23 @@ impl Render for WorkbenchShell {
             .child(
                 TitleBar::new().child(
                     h_flex()
-                        .flex_1().items_center().justify_between().pr_2().gap_2()
+                        .flex_1().items_center().justify_between().pr_3().gap_3()
                         .child(
-                            h_flex().gap_1p5().items_center()
+                            h_flex().gap_2().items_center()
                                 .child(
-                                    div().size(px(22.)).rounded_md().bg(Hsla::from(rgba(0x2563ebff))).flex().items_center().justify_center()
-                                        .child(Icon::new(LucideIcon::Layers).xsmall().text_color(Hsla::from(rgba(0xeeefffff)))),
+                                    div().size(px(24.)).rounded_md().bg(Hsla::from(rgba(0x2563ebff))).flex().items_center().justify_center()
+                                        .child(Icon::new(LucideIcon::Layers).small().text_color(Hsla::from(rgba(0xffffffff)))),
                                 )
                                 .child(div().text_sm().font_weight(FontWeight::BOLD).child("andclient"))
-                                .child(Button::new("tb-menu").icon(LucideIcon::Menu).tooltip("Application Menu").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| {
+                                .child(Button::new("tb-menu").icon(LucideIcon::Menu).tooltip("Application Menu").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
                                     this.customize_open = false; this.gear_open = false; this.menu_open = !this.menu_open; cx.notify();
                                 })))
-                                // Mode switcher pills: IDE | DB | API | Term
+                                // Mode switcher pills: DB | IDE | API | Term
                                 .child(
-                                    h_flex().p_0p5().gap_0p5().rounded_md().bg(cx.theme().background).border_1().border_color(border)
+                                    h_flex().p_0p5().gap_1().rounded_md().bg(cx.theme().background).border_1().border_color(border)
                                         .children([("db", "DB"), ("ide", "IDE"), ("api", "API"), ("term", "Term")].into_iter().map(|(k, lbl)| {
                                             let active = prefs.workspace_mode == k;
-                                            Button::new(SharedString::from(format!("mode-{k}"))).label(lbl).xsmall()
+                                            Button::new(SharedString::from(format!("mode-{k}"))).label(lbl).with_size(ctrl_sz)
                                                 .when(active, |b| b.primary())
                                                 .when(!active, |b| b.ghost())
                                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -1080,30 +1224,30 @@ impl Render for WorkbenchShell {
                                         })),
                                 ),
                         )
-                        // Rounded Command Center Search Pill
+                        // Spacious Command Center Search Pill
                         .child(
                             h_flex()
                                 .id("tb-cmd-center")
-                                .px_3().py_1().gap_2().rounded_md().bg(cx.theme().background).border_1().border_color(border)
-                                .min_w(px(280.)).cursor_pointer().items_center().justify_between()
+                                .h(px(30.)).px_3().gap_2().rounded_md().bg(cx.theme().background).border_1().border_color(border)
+                                .min_w(px(320.)).cursor_pointer().items_center().justify_between()
                                 .hover(|s| s.border_color(cx.theme().ring))
-                                .on_click(cx.listener(|this, _, _, cx| { this.close_popovers(); this.palette_open = true; cx.notify(); }))
+                                .on_click(cx.listener(|this, _, _, cx| { this.close_popovers(); this.palette_selected_ix = 0; this.palette_open = true; cx.notify(); }))
                                 .child(h_flex().gap_1p5().items_center()
-                                    .child(Icon::new(LucideIcon::Search).xsmall().text_color(muted))
+                                    .child(Icon::new(LucideIcon::Search).small().text_color(muted))
                                     .child(div().text_xs().text_color(muted).child("Search commands, tables, or extensions...")))
-                                .child(div().px_1().rounded_sm().bg(cx.theme().secondary).border_1().border_color(border).text_xs().text_color(muted).child("⌘P")),
+                                .child(div().px_1p5().py_0p5().rounded_sm().bg(cx.theme().secondary).border_1().border_color(border).text_xs().text_color(muted).child("⌘P")),
                         )
                         .child(
-                            h_flex().gap_1().items_center()
-                                .child(Button::new("tb-cust").icon(LucideIcon::SlidersHorizontal).tooltip("Customize Layout, Gaps, Rounding & Volcano Tabs").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| {
+                            h_flex().gap_1p5().items_center()
+                                .child(Button::new("tb-cust").icon(LucideIcon::SlidersHorizontal).tooltip("Customize Layout, Gaps, Rounding & Volcano Tabs").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| {
                                     this.menu_open = false; this.gear_open = false; this.customize_open = !this.customize_open; cx.notify();
                                 })))
-                                .child(Button::new("tb-left").icon(LucideIcon::PanelLeft).tooltip("Toggle Primary Side Bar (⌘B)").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Left, window, cx))))
-                                .child(Button::new("tb-bottom").icon(LucideIcon::PanelBottom).tooltip("Toggle Bottom Panel / Terminal (⌘J)").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Bottom, window, cx))))
-                                .child(Button::new("tb-right").icon(LucideIcon::PanelRight).tooltip("Toggle Secondary Inspector").ghost().xsmall().on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Right, window, cx))))
-                                .child(Button::new("tb-run").icon(LucideIcon::Play).tooltip("Open SQL Console").primary().xsmall().on_click(cx.listener(|this, _, window, cx| this.open_sql_tab(window, cx))))
+                                .child(Button::new("tb-left").icon(LucideIcon::PanelLeft).tooltip("Toggle Primary Side Bar (⌘B)").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Left, window, cx))))
+                                .child(Button::new("tb-bottom").icon(LucideIcon::PanelBottom).tooltip("Toggle Bottom Panel / Terminal (⌘J)").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Bottom, window, cx))))
+                                .child(Button::new("tb-right").icon(LucideIcon::PanelRight).tooltip("Toggle Secondary Inspector (⌘⇧B)").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| this.toggle_dock(DockPlacement::Right, window, cx))))
+                                .child(Button::new("tb-run").icon(LucideIcon::Play).label("SQL").tooltip("Open SQL Console").primary().with_size(ctrl_sz).on_click(cx.listener(|this, _, window, cx| this.open_sql_tab(window, cx))))
                                 .child(
-                                    div().px_2().py_0p5().rounded_md().bg(rss_col.opacity(0.14)).border_1().border_color(rss_col.opacity(0.4))
+                                    div().px_2().py_1().rounded_md().bg(rss_col.opacity(0.14)).border_1().border_color(rss_col.opacity(0.4))
                                         .text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(rss_col)
                                         .child(format!("{rss_mb:.1} MB")),
                                 ),
@@ -1188,16 +1332,28 @@ fn main() {
             KeyBinding::new("cmd-shift-p", OpenPalette, None),
             KeyBinding::new("ctrl-p", OpenPalette, None),
             KeyBinding::new("ctrl-shift-p", OpenPalette, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("ctrl-,", OpenSettings, None),
             KeyBinding::new("ctrl-`", OpenNewTerminal, None),
             KeyBinding::new("cmd-shift-x", OpenExtensions, None),
             KeyBinding::new("ctrl-shift-x", OpenExtensions, None),
             KeyBinding::new("cmd-shift-n", OpenNewConnection, None),
+            KeyBinding::new("ctrl-shift-n", OpenNewConnection, None),
             KeyBinding::new("cmd-b", ToggleLeftDock, None),
             KeyBinding::new("ctrl-b", ToggleLeftDock, None),
             KeyBinding::new("cmd-j", ToggleBottomDock, None),
             KeyBinding::new("ctrl-j", ToggleBottomDock, None),
             KeyBinding::new("cmd-shift-b", ToggleRightDock, None),
+            KeyBinding::new("ctrl-shift-b", ToggleRightDock, None),
+            KeyBinding::new("cmd-shift-l", ToggleThemeMode, None),
+            KeyBinding::new("ctrl-shift-l", ToggleThemeMode, None),
+            KeyBinding::new("ctrl-tab", NextTab, None),
+            KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+            KeyBinding::new("cmd-shift-]", NextTab, None),
+            KeyBinding::new("cmd-shift-[", PrevTab, None),
             KeyBinding::new("shift-escape", ToggleZoom, None),
+            KeyBinding::new("escape", CancelOverlay, None),
+            KeyBinding::new("cmd-w", ClosePanel, None),
             KeyBinding::new("ctrl-w", ClosePanel, None),
         ]);
 

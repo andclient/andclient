@@ -1,7 +1,7 @@
 //! Core editor, data grid, API client, welcome, inspector, output, problems, and MCP panels.
 
 use crate::icons::resolve_icon;
-use crate::state::{InspectorPayload, WorkbenchStore};
+use crate::state::{InspectorPayload, WorkbenchStore, control_size};
 use crate::table_view::ResultTableDelegate;
 use andclient_core::{
     EngineKind, KeymapPreset, PackageManifest, QueryResult, ThemePalette, build_table_query,
@@ -82,6 +82,7 @@ impl Panel for WelcomePanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         tab_title_with_icon(LucideIcon::Sparkles, "Welcome")
     }
+    fn inner_padding(&self, _: &App) -> bool { false }
 }
 
 impl Render for WelcomePanel {
@@ -99,6 +100,7 @@ impl Render for WelcomePanel {
                 st.focused_pane == "center",
             )
         };
+        let ctrl_sz = control_size(prefs.density);
         let bg = cx.theme().background;
         let card = cx.theme().secondary;
         let border = if focused && ring_px > 0.0 { cx.theme().ring } else { cx.theme().border };
@@ -154,6 +156,7 @@ impl Render for WelcomePanel {
                                 Button::new("wl-new-conn")
                                     .icon(LucideIcon::Plus)
                                     .label("New Connection")
+                                    .with_size(ctrl_sz)
                                     .primary()
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenNewConnection { initial_driver_id: None }))),
                             )
@@ -161,24 +164,28 @@ impl Render for WelcomePanel {
                                 Button::new("wl-sample")
                                     .icon(LucideIcon::Database)
                                     .label("Create Sample SQLite DB")
+                                    .with_size(ctrl_sz)
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::CreateSampleSqlite))),
                             )
                             .child(
                                 Button::new("wl-sql")
                                     .icon(LucideIcon::CodeXml)
                                     .label("SQL Console")
+                                    .with_size(ctrl_sz)
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSqlConsole))),
                             )
                             .child(
                                 Button::new("wl-ext")
                                     .icon(LucideIcon::Blocks)
                                     .label("Browse Extensions & Drivers")
+                                    .with_size(ctrl_sz)
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".to_string())))),
                             )
                             .child(
                                 Button::new("wl-settings")
                                     .icon(LucideIcon::Settings)
                                     .label("Settings")
+                                    .with_size(ctrl_sz)
                                     .ghost()
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSettings { section: None }))),
                             )
@@ -186,6 +193,7 @@ impl Render for WelcomePanel {
                                 Button::new("wl-term")
                                     .icon(LucideIcon::SquareTerminal)
                                     .label("Open Terminal")
+                                    .with_size(ctrl_sz)
                                     .ghost()
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTerminal))),
                             )
@@ -193,6 +201,7 @@ impl Render for WelcomePanel {
                                 Button::new("wl-cust")
                                     .icon(LucideIcon::SlidersHorizontal)
                                     .label("Customize Layout")
+                                    .with_size(ctrl_sz)
                                     .ghost()
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenCustomizeLayout))),
                             ),
@@ -330,6 +339,7 @@ pub struct TableBrowserPanel {
     table_state: Entity<TableState<ResultTableDelegate>>,
     json_editor: Entity<EditorState>,
     status: String,
+    selection_label: String,
     _subs: Vec<Subscription>,
 }
 
@@ -377,6 +387,7 @@ impl TableBrowserPanel {
             table_state: table_state.clone(),
             json_editor,
             status: "Ready".to_string(),
+            selection_label: "No cell".to_string(),
             _subs: Vec::new(),
         };
 
@@ -399,14 +410,17 @@ impl TableBrowserPanel {
                     let col = del.result.columns.get(*col_ix).map(|c| c.name.clone()).unwrap_or_default();
                     let val = del.cell_value(*row_ix, *col_ix).map(|v| v.display()).unwrap_or_default();
                     let row_json = del.row_json_pretty(*row_ix);
+                    this.selection_label = format!("R{} · C{} ({col})", row_ix + 1, col_ix + 1);
                     this.store.update(cx, |st, cx| {
                         st.inspector = InspectorPayload::Cell { column: col, value: val, row_json };
                         cx.notify();
                     });
                     cx.emit(WorkbenchActionEvent::InspectUpdated);
+                    cx.notify();
                 }
                 TableEvent::SelectRow(row_ix) => {
                     let row_json = tbl.read(cx).delegate().row_json_pretty(*row_ix);
+                    this.selection_label = format!("Row {} selected", row_ix + 1);
                     this.store.update(cx, |st, cx| {
                         st.inspector = InspectorPayload::Cell {
                             column: format!("Row {}", row_ix + 1),
@@ -416,6 +430,7 @@ impl TableBrowserPanel {
                         cx.notify();
                     });
                     cx.emit(WorkbenchActionEvent::InspectUpdated);
+                    cx.notify();
                 }
                 _ => {}
             }
@@ -491,14 +506,16 @@ impl Panel for TableBrowserPanel {
         tab_title_with_icon(LucideIcon::Table2, self.table_name.clone())
     }
     fn zoom_control(&self, _: &App) -> Option<PanelControl> { Some(PanelControl::Toolbar) }
+    fn inner_padding(&self, _: &App) -> bool { false }
 }
 
 impl Render for TableBrowserPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (focused, radius, ring_px, gap_px, gapped) = {
+        let (focused, radius, ring_px, gap_px, gapped, density) = {
             let st = self.store.read(cx);
-            (st.focused_pane == "center", st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode)
+            (st.focused_pane == "center", st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode, st.prefs.density)
         };
+        let ctrl_sz = control_size(density);
         let border = cx.theme().border;
         let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
         let muted = cx.theme().muted_foreground;
@@ -522,23 +539,24 @@ impl Render for TableBrowserPanel {
             .overflow_hidden()
             .child(
                 h_flex()
-                    .px_2()
-                    .py_1p5()
+                    .px_3()
+                    .py_2()
                     .gap_2()
                     .bg(bar_bg)
                     .border_b_1()
                     .border_color(border)
                     .items_center()
-                    .child(Icon::new(LucideIcon::Funnel).xsmall().text_color(muted))
-                    .child(div().flex_1().min_w(px(160.)).child(Input::new(&self.where_input).xsmall()))
-                    .child(div().w(px(180.)).child(Input::new(&self.order_input).xsmall()))
+                    .flex_wrap()
+                    .child(Icon::new(LucideIcon::Funnel).small().text_color(muted))
+                    .child(div().flex_1().min_w(px(240.)).child(Input::new(&self.where_input).with_size(ctrl_sz)))
+                    .child(div().w(px(210.)).min_w(px(160.)).child(Input::new(&self.order_input).with_size(ctrl_sz)))
                     .child(
                         Button::new("tbl-apply")
                             .icon(LucideIcon::Play)
                             .label("Apply")
                             .tooltip("Run WHERE and ORDER BY filter")
                             .primary()
-                            .xsmall()
+                            .with_size(ctrl_sz)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.page = 0;
                                 this.reload(window, cx);
@@ -547,9 +565,10 @@ impl Render for TableBrowserPanel {
                     .child(
                         Button::new("tbl-clear")
                             .icon(LucideIcon::Eraser)
+                            .label("Clear")
                             .tooltip("Clear filter")
                             .ghost()
-                            .xsmall()
+                            .with_size(ctrl_sz)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.where_input.update(cx, |i, cx| i.set_value("", window, cx));
                                 this.order_input.update(cx, |i, cx| i.set_value("", window, cx));
@@ -561,8 +580,7 @@ impl Render for TableBrowserPanel {
                         Button::new("tbl-limit")
                             .label(format!("LIMIT {}", self.limit))
                             .tooltip("Cycle page row limit")
-                            .ghost()
-                            .xsmall()
+                            .with_size(ctrl_sz)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.limit = match this.limit { 50 => 200, 200 => 500, 500 => 1000, _ => 50 };
                                 this.reload(window, cx);
@@ -573,28 +591,30 @@ impl Render for TableBrowserPanel {
                             .icon(LucideIcon::RefreshCw)
                             .tooltip("Reload table")
                             .ghost()
-                            .xsmall()
+                            .with_size(ctrl_sz)
                             .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
                     ),
             )
             .child(
                 h_flex()
-                    .px_2()
-                    .py_1()
-                    .gap_1p5()
+                    .px_3()
+                    .py_1p5()
+                    .gap_2()
                     .border_b_1()
                     .border_color(border)
                     .items_center()
                     .justify_between()
+                    .flex_wrap()
                     .child(
                         h_flex()
-                            .gap_1()
+                            .gap_1p5()
+                            .items_center()
                             .child(
                                 Button::new("tbl-mode-grid")
                                     .icon(LucideIcon::Table2)
                                     .label("Table")
                                     .tooltip("View as spreadsheet grid")
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .when(!self.json_mode, |b| b.primary())
                                     .on_click(cx.listener(|this, _, _, cx| { this.json_mode = false; cx.notify(); })),
                             )
@@ -603,17 +623,18 @@ impl Render for TableBrowserPanel {
                                     .icon(LucideIcon::Braces)
                                     .label("JSON")
                                     .tooltip("View as formatted selectable JSON")
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .when(self.json_mode, |b| b.primary())
                                     .on_click(cx.listener(|this, _, _, cx| { this.json_mode = true; cx.notify(); })),
                             )
+                            .child(div().w(px(1.)).h(px(18.)).bg(border))
                             .child(
                                 Button::new("tbl-copy-csv")
                                     .icon(LucideIcon::Copy)
                                     .label("CSV")
                                     .tooltip("Copy visible rows as CSV")
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let csv = this.table_state.read(cx).delegate().result.to_delimited(',');
                                         cx.write_to_clipboard(ClipboardItem::new_string(csv));
@@ -625,7 +646,7 @@ impl Render for TableBrowserPanel {
                                     .label("JSON")
                                     .tooltip("Copy visible rows as JSON")
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let j = this.table_state.read(cx).delegate().result.to_json_pretty();
                                         cx.write_to_clipboard(ClipboardItem::new_string(j));
@@ -637,7 +658,7 @@ impl Render for TableBrowserPanel {
                                     .label("SQL")
                                     .tooltip("Copy visible rows as SQL INSERT statements")
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let engine = this.store.read(cx).find_connection(&this.conn_id).map(|c| c.engine).unwrap_or(EngineKind::Sqlite);
                                         let sql = this.table_state.read(cx).delegate().result.to_sql_inserts(&this.table_name, engine);
@@ -648,15 +669,28 @@ impl Render for TableBrowserPanel {
                     )
                     .child(
                         h_flex()
-                            .gap_1p5()
+                            .gap_2()
                             .items_center()
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(cx.theme().list_active)
+                                    .border_1()
+                                    .border_color(cx.theme().list_active_border.opacity(0.6))
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(cx.theme().foreground)
+                                    .child(self.selection_label.clone()),
+                            )
                             .child(div().text_xs().text_color(muted).child(self.status.clone()))
                             .child(
                                 Button::new("tbl-prev")
                                     .icon(LucideIcon::ChevronLeft)
                                     .tooltip("Previous page")
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if this.page > 0 { this.page -= 1; this.reload(window, cx); }
                                     })),
@@ -666,7 +700,7 @@ impl Render for TableBrowserPanel {
                                     .icon(LucideIcon::ChevronRight)
                                     .tooltip("Next page")
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.page += 1;
                                         this.reload(window, cx);
@@ -675,8 +709,8 @@ impl Render for TableBrowserPanel {
                     ),
             )
             .child(
-                div().flex_1().min_h_0().child(if self.json_mode {
-                    Editor::new(&self.json_editor).readonly(true).bordered(false).into_any_element()
+                div().flex_1().min_h_0().size_full().child(if self.json_mode {
+                    Editor::new(&self.json_editor).size_full().readonly(true).bordered(false).into_any_element()
                 } else {
                     DataTable::new(&self.table_state).stripe(true).bordered(true).into_any_element()
                 }),
@@ -796,11 +830,12 @@ impl Panel for SqlConsolePanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         tab_title_with_icon(LucideIcon::CodeXml, "SQL Console")
     }
+    fn inner_padding(&self, _: &App) -> bool { false }
 }
 
 impl Render for SqlConsolePanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (active_name, focused, radius, ring_px, gap_px, gapped, nested_gapped, nested_gap_px) = {
+        let (active_name, focused, radius, ring_px, gap_px, gapped, density) = {
             let st = self.store.read(cx);
             (
                 st.active_connection().map(|c| c.name.clone()).unwrap_or_else(|| "None".into()),
@@ -809,14 +844,13 @@ impl Render for SqlConsolePanel {
                 st.prefs.focus_ring_px,
                 st.prefs.dock_gap_px,
                 st.prefs.gapped_mode,
-                st.prefs.nested_gapped_mode,
-                st.prefs.dock_nested_gap_px,
+                st.prefs.density,
             )
         };
+        let ctrl_sz = control_size(density);
         let border = cx.theme().border;
         let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
         let muted = cx.theme().muted_foreground;
-        let inner_pad = if nested_gapped { nested_gap_px } else { 0.0 };
 
         div()
             .size_full()
@@ -836,7 +870,7 @@ impl Render for SqlConsolePanel {
             .overflow_hidden()
             .child(
                 h_flex()
-                    .px_2()
+                    .px_3()
                     .py_1p5()
                     .gap_2()
                     .border_b_1()
@@ -854,20 +888,20 @@ impl Render for SqlConsolePanel {
                                     .label("Run")
                                     .tooltip("Execute SQL query")
                                     .primary()
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .on_click(cx.listener(|this, _, window, cx| this.run_sql(window, cx))),
                             )
                             .child(
                                 Button::new("sql-mode-tbl")
                                     .label("Table")
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .when(!self.json_mode, |b| b.primary())
                                     .on_click(cx.listener(|this, _, _, cx| { this.json_mode = false; cx.notify(); })),
                             )
                             .child(
                                 Button::new("sql-mode-json")
                                     .label("JSON")
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .when(self.json_mode, |b| b.primary())
                                     .on_click(cx.listener(|this, _, _, cx| { this.json_mode = true; cx.notify(); })),
                             )
@@ -876,7 +910,7 @@ impl Render for SqlConsolePanel {
                                     .icon(LucideIcon::Copy)
                                     .label("CSV")
                                     .ghost()
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let csv = this.table_state.read(cx).delegate().result.to_delimited(',');
                                         cx.write_to_clipboard(ClipboardItem::new_string(csv));
@@ -893,30 +927,20 @@ impl Render for SqlConsolePanel {
                     ),
             )
             .child(
-                div().flex_1().min_h_0().when(nested_gapped, |el| el.p(px(inner_pad))).bg(cx.theme().background).child(
+                div().flex_1().min_h_0().size_full().child(
                     v_resizable("sql-split")
                         .child(
                             resizable_panel()
-                                .size(px(210.))
+                                .size(px(220.))
                                 .size_range(px(90.)..px(600.))
-                                .child(
-                                    div()
-                                        .size_full()
-                                        .when(nested_gapped, |el| el.pb(px(inner_pad * 0.5)))
-                                        .child(div().size_full().bg(cx.theme().secondary).when(nested_gapped, |el| el.rounded(px((radius - 2.0).max(0.0))).border_1().border_color(border).overflow_hidden()).child(Editor::new(&self.editor).bordered(false))),
-                                ),
+                                .child(div().size_full().child(Editor::new(&self.editor).size_full().bordered(false))),
                         )
                         .child(
-                            resizable_panel().child(
-                                div()
-                                    .size_full()
-                                    .when(nested_gapped, |el| el.pt(px(inner_pad * 0.5)))
-                                    .child(div().size_full().bg(cx.theme().secondary).when(nested_gapped, |el| el.rounded(px((radius - 2.0).max(0.0))).border_1().border_color(border).overflow_hidden()).child(if self.json_mode {
-                                        Editor::new(&self.json_editor).readonly(true).bordered(false).into_any_element()
-                                    } else {
-                                        DataTable::new(&self.table_state).stripe(true).bordered(true).into_any_element()
-                                    })),
-                            ),
+                            resizable_panel().child(div().size_full().border_t_1().border_color(border).child(if self.json_mode {
+                                Editor::new(&self.json_editor).size_full().readonly(true).bordered(false).into_any_element()
+                            } else {
+                                DataTable::new(&self.table_state).stripe(true).bordered(true).into_any_element()
+                            })),
                         ),
                 ),
             ))
@@ -1020,11 +1044,12 @@ impl Panel for ApiClientPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         tab_title_with_icon(LucideIcon::Globe, "API Client")
     }
+    fn inner_padding(&self, _: &App) -> bool { false }
 }
 
 impl Render for ApiClientPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (has_driver, http_manifest, focused, radius, ring_px, gap_px, gapped, nested_gapped, nested_gap_px) = {
+        let (has_driver, http_manifest, focused, radius, ring_px, gap_px, gapped, density) = {
             let st = self.store.read(cx);
             (
                 st.registry.is_enabled("driver-http-rest"),
@@ -1034,15 +1059,14 @@ impl Render for ApiClientPanel {
                 st.prefs.focus_ring_px,
                 st.prefs.dock_gap_px,
                 st.prefs.gapped_mode,
-                st.prefs.nested_gapped_mode,
-                st.prefs.dock_nested_gap_px,
+                st.prefs.density,
             )
         };
+        let ctrl_sz = control_size(density);
         let border = cx.theme().border;
         let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
         let muted = cx.theme().muted_foreground;
         let warn = cx.theme().warning;
-        let inner_pad = if nested_gapped { nested_gap_px } else { 0.0 };
 
         div()
             .size_full()
@@ -1084,7 +1108,7 @@ impl Render for ApiClientPanel {
                                     .icon(LucideIcon::Download)
                                     .label("Install HTTP Driver")
                                     .primary()
-                                    .xsmall()
+                                    .with_size(ctrl_sz)
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         cx.emit(WorkbenchActionEvent::InstallPackage(m.clone()));
                                     })),
@@ -1099,11 +1123,12 @@ impl Render for ApiClientPanel {
                     .bg(cx.theme().tab_bar)
                     .border_b_1()
                     .border_color(border)
+                    .items_center()
                     .child(
                         Button::new("api-method")
                             .label(self.method.clone())
                             .tooltip("Cycle HTTP method")
-                            .xsmall()
+                            .with_size(ctrl_sz)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.method = match this.method.as_str() {
                                     "GET" => "POST",
@@ -1115,35 +1140,25 @@ impl Render for ApiClientPanel {
                                 cx.notify();
                             })),
                     )
-                    .child(div().flex_1().child(Input::new(&self.url_input).xsmall()))
+                    .child(div().flex_1().min_w(px(220.)).child(Input::new(&self.url_input).with_size(ctrl_sz)))
                     .child(
                         Button::new("api-send")
                             .icon(LucideIcon::Play)
                             .label("Send")
                             .primary()
-                            .xsmall()
+                            .with_size(ctrl_sz)
                             .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
                     )
                     .child(div().text_xs().text_color(muted).child(self.status.clone())),
             )
             .child(
-                div().flex_1().min_h_0().when(nested_gapped, |el| el.p(px(inner_pad))).bg(cx.theme().background).child(
+                div().flex_1().min_h_0().size_full().child(
                     v_resizable("api-split")
                         .child(
-                            resizable_panel().size(px(140.)).child(
-                                div()
-                                    .size_full()
-                                    .when(nested_gapped, |el| el.pb(px(inner_pad * 0.5)))
-                                    .child(div().size_full().bg(cx.theme().secondary).when(nested_gapped, |el| el.rounded(px((radius - 2.0).max(0.0))).border_1().border_color(border).overflow_hidden()).child(Editor::new(&self.body_editor).bordered(false))),
-                            ),
+                            resizable_panel().size(px(160.)).child(div().size_full().child(Editor::new(&self.body_editor).size_full().bordered(false))),
                         )
                         .child(
-                            resizable_panel().child(
-                                div()
-                                    .size_full()
-                                    .when(nested_gapped, |el| el.pt(px(inner_pad * 0.5)))
-                                    .child(div().size_full().bg(cx.theme().secondary).when(nested_gapped, |el| el.rounded(px((radius - 2.0).max(0.0))).border_1().border_color(border).overflow_hidden()).child(Editor::new(&self.response_editor).readonly(true).bordered(false))),
-                            ),
+                            resizable_panel().child(div().size_full().border_t_1().border_color(border).child(Editor::new(&self.response_editor).size_full().readonly(true).bordered(false))),
                         ),
                 ),
             ))
@@ -1207,6 +1222,7 @@ impl Panel for InspectorPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         tab_title_with_icon(LucideIcon::Braces, "Inspector")
     }
+    fn inner_padding(&self, _: &App) -> bool { false }
 }
 
 impl Render for InspectorPanel {
@@ -1255,7 +1271,7 @@ impl Render for InspectorPanel {
                             })),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).readonly(true).bordered(false))))
+            .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.editor).size_full().readonly(true).bordered(false))))
     }
 }
 
@@ -1301,6 +1317,7 @@ impl Panel for OutputPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         tab_title_with_icon(LucideIcon::FileText, "Output")
     }
+    fn inner_padding(&self, _: &App) -> bool { false }
 }
 
 impl Render for OutputPanel {
@@ -1358,7 +1375,7 @@ impl Render for OutputPanel {
                             })),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).readonly(true).bordered(false))))
+            .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.editor).size_full().readonly(true).bordered(false))))
     }
 }
 
@@ -1400,6 +1417,7 @@ impl Panel for ProblemsPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         tab_title_with_icon(LucideIcon::TriangleAlert, "Problems")
     }
+    fn inner_padding(&self, _: &App) -> bool { false }
 }
 
 impl Render for ProblemsPanel {
@@ -1446,7 +1464,7 @@ impl Render for ProblemsPanel {
                             })),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).readonly(true).bordered(false))))
+            .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.editor).size_full().readonly(true).bordered(false))))
     }
 }
 
@@ -1495,6 +1513,7 @@ impl Panel for McpPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         tab_title_with_icon(LucideIcon::Bot, "MCP Server")
     }
+    fn inner_padding(&self, _: &App) -> bool { false }
 }
 
 impl Render for McpPanel {
@@ -1543,6 +1562,6 @@ impl Render for McpPanel {
                             })),
                     ),
             )
-            .child(div().flex_1().min_h_0().child(Editor::new(&self.editor).readonly(true).bordered(false))))
+            .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.editor).size_full().readonly(true).bordered(false))))
     }
 }

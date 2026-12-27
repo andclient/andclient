@@ -3,7 +3,7 @@
 
 use crate::icons::{package_tint, resolve_icon};
 use crate::panels::{WorkbenchActionEvent, tab_title_with_icon};
-use crate::state::WorkbenchStore;
+use crate::state::{WorkbenchStore, control_size};
 use andclient_core::{
     DensityPreset, KeymapPreset, PackageKind, PackageManifest, SettingFieldType,
 };
@@ -73,6 +73,7 @@ impl Panel for PackageDetailPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         tab_title_with_icon(resolve_icon(self.manifest.display_icon()), self.manifest.name.clone())
     }
+    fn inner_padding(&self, _: &App) -> bool { false }
 }
 
 impl Render for PackageDetailPanel {
@@ -147,7 +148,7 @@ impl Render for PackageDetailPanel {
                 .border_1()
                 .border_color(cx.theme().border)
                 .overflow_hidden()
-                .child(Editor::new(&self.manifest_editor).readonly(true).bordered(false))
+                .child(Editor::new(&self.manifest_editor).size_full().readonly(true).bordered(false))
                 .into_any_element(),
             _ => v_flex()
                 .flex_1()
@@ -387,6 +388,7 @@ impl Panel for SettingsPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         tab_title_with_icon(LucideIcon::Settings, "Settings")
     }
+    fn inner_padding(&self, _: &App) -> bool { false }
 }
 
 impl Render for SettingsPanel {
@@ -430,49 +432,44 @@ impl Render for SettingsPanel {
                 )
             }));
 
+        let ctrl_sz = control_size(prefs.density);
         let body: AnyElement = if self.active_section == "core" {
             v_flex()
                 .flex_1().id("set-body-core").overflow_y_scroll().p_6().gap_4()
                 .child(div().text_xl().font_weight(FontWeight::BOLD).text_color(fg).child("Layout, Volcano Tabs & Appearance"))
                 .child(
                     v_flex().p_4().gap_3().rounded_lg().border_1().border_color(cx.theme().border).bg(cx.theme().background)
-                        .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(fg).child("Floating Cards, Gaps, Rounding & Tabs"))
+                        .child(div().text_sm().font_weight(FontWeight::BOLD).text_color(fg).child("Panel Gaps, Rounding & Tabs"))
                         .child(h_flex().gap_4().flex_wrap()
-                            .child(Switch::new("st-gap-on").checked(prefs.gapped_mode).label("Gapped floating cards").on_click(cx.listener(|this, c, _, cx| { this.store.update(cx, |st, _| { st.prefs.gapped_mode = *c; st.save_prefs(); }); cx.emit(WorkbenchActionEvent::PreferencesChanged); })))
-                            .child(Switch::new("st-nest-gap-on").checked(prefs.nested_gapped_mode).label("Nested split gaps").on_click(cx.listener(|this, c, _, cx| { this.store.update(cx, |st, _| { st.prefs.nested_gapped_mode = *c; st.save_prefs(); }); cx.emit(WorkbenchActionEvent::PreferencesChanged); })))
+                            .child(Switch::new("st-gap-on").checked(prefs.gapped_mode).label("Outer panel gaps").on_click(cx.listener(|this, c, _, cx| { this.store.update(cx, |st, _| { st.prefs.gapped_mode = *c; st.save_prefs(); }); cx.emit(WorkbenchActionEvent::PreferencesChanged); })))
                             .child(Switch::new("st-volcano").checked(prefs.volcano_tabs).label("Curved volcano active tabs").on_click(cx.listener(|this, c, _, cx| { this.store.update(cx, |st, _| { st.prefs.volcano_tabs = *c; st.save_prefs(); }); cx.emit(WorkbenchActionEvent::PreferencesChanged); })))
                             .child(Switch::new("st-act-bar").checked(prefs.show_activity_bar).label("Show Activity Bar").on_click(cx.listener(|this, c, _, cx| { this.store.update(cx, |st, _| { st.prefs.show_activity_bar = *c; st.save_prefs(); }); cx.emit(WorkbenchActionEvent::PreferencesChanged); })))
                             .child(Switch::new("st-stat-bar").checked(prefs.show_status_bar).label("Show Status Bar").on_click(cx.listener(|this, c, _, cx| { this.store.update(cx, |st, _| { st.prefs.show_status_bar = *c; st.save_prefs(); }); cx.emit(WorkbenchActionEvent::PreferencesChanged); }))))
                         .child(h_flex().gap_1p5().flex_wrap().items_center()
-                            .child(div().text_xs().text_color(muted).child("Gap:"))
+                            .child(div().text_xs().text_color(muted).child("Panel Gap:"))
                             .children([0.0f32, 2.0, 4.0, 6.0, 8.0].into_iter().map(|g| {
-                                Button::new(SharedString::from(format!("sgap-{g}"))).label(format!("{g:.0}px")).xsmall().when((prefs.dock_gap_px - g).abs() < 0.1, |b| b.primary())
+                                Button::new(SharedString::from(format!("sgap-{g}"))).label(format!("{g:.0}px")).with_size(ctrl_sz).when((prefs.dock_gap_px - g).abs() < 0.1, |b| b.primary())
                                     .on_click(cx.listener(move |this, _, _, cx| { this.store.update(cx, |st, _| { st.prefs.dock_gap_px = g; st.prefs.gapped_mode = g > 0.0; st.save_prefs(); }); cx.emit(WorkbenchActionEvent::PreferencesChanged); }))
                             }))
-                            .child(div().pl_2().text_xs().text_color(muted).child("Nested:"))
-                            .children([0.0f32, 2.0, 3.0, 4.0, 6.0].into_iter().map(|g| {
-                                Button::new(SharedString::from(format!("sngap-{g}"))).label(format!("{g:.0}px")).xsmall().when((prefs.dock_nested_gap_px - g).abs() < 0.1, |b| b.primary())
-                                    .on_click(cx.listener(move |this, _, _, cx| { this.store.update(cx, |st, _| { st.prefs.dock_nested_gap_px = g; st.prefs.nested_gapped_mode = g > 0.0; st.save_prefs(); }); cx.emit(WorkbenchActionEvent::PreferencesChanged); }))
-                            }))
-                            .child(div().pl_2().text_xs().text_color(muted).child("Radius:"))
-                            .children([0.0f32, 4.0, 6.0, 8.0, 12.0].into_iter().map(|r| {
-                                Button::new(SharedString::from(format!("srad-{r}"))).label(format!("{r:.0}px")).xsmall().when((prefs.radius_px - r).abs() < 0.1, |b| b.primary())
+                            .child(div().pl_2().text_xs().text_color(muted).child("Rounding (panels + volcano tabs):"))
+                            .children([0.0f32, 4.0, 6.0, 8.0, 12.0, 16.0].into_iter().map(|r| {
+                                Button::new(SharedString::from(format!("srad-{r}"))).label(format!("{r:.0}px")).with_size(ctrl_sz).when((prefs.radius_px - r).abs() < 0.1, |b| b.primary())
                                     .on_click(cx.listener(move |this, _, _, cx| { this.store.update(cx, |st, _| { st.prefs.radius_px = r; st.save_prefs(); }); cx.emit(WorkbenchActionEvent::PreferencesChanged); }))
                             }))
                             .child(div().pl_2().text_xs().text_color(muted).child("Focus Ring:"))
                             .children([0.0f32, 1.0, 1.5, 2.0].into_iter().map(|w| {
-                                Button::new(SharedString::from(format!("sring-{w}"))).label(format!("{w}px")).xsmall().when((prefs.focus_ring_px - w).abs() < 0.1, |b| b.primary())
+                                Button::new(SharedString::from(format!("sring-{w}"))).label(format!("{w}px")).with_size(ctrl_sz).when((prefs.focus_ring_px - w).abs() < 0.1, |b| b.primary())
                                     .on_click(cx.listener(move |this, _, _, cx| { this.store.update(cx, |st, _| { st.prefs.focus_ring_px = w; st.save_prefs(); }); cx.emit(WorkbenchActionEvent::PreferencesChanged); }))
                             })))
                         .child(h_flex().gap_1p5().flex_wrap().items_center()
-                            .child(div().text_xs().text_color(muted).child("Density:"))
+                            .child(div().text_xs().text_color(muted).child("Density (inputs & buttons):"))
                             .children([DensityPreset::Compact, DensityPreset::Normal, DensityPreset::Relaxed].into_iter().map(|d| {
-                                Button::new(SharedString::from(format!("sd-{d:?}"))).label(format!("{d:?}")).xsmall().when(prefs.density == d, |b| b.primary())
+                                Button::new(SharedString::from(format!("sd-{d:?}"))).label(format!("{d:?}")).with_size(ctrl_sz).when(prefs.density == d, |b| b.primary())
                                     .on_click(cx.listener(move |this, _, _, cx| { this.store.update(cx, |st, _| { st.prefs.density = d; st.save_prefs(); }); cx.emit(WorkbenchActionEvent::PreferencesChanged); }))
                             }))
                             .child(div().pl_2().text_xs().text_color(muted).child("Keymap:"))
                             .children([KeymapPreset::Standard, KeymapPreset::Classic, KeymapPreset::Compact, KeymapPreset::Grid, KeymapPreset::Chord].into_iter().map(|kp| {
-                                Button::new(SharedString::from(format!("skp-{}", kp.label()))).label(kp.label()).xsmall().when(prefs.keymap == kp, |b| b.primary())
+                                Button::new(SharedString::from(format!("skp-{}", kp.label()))).label(kp.label()).with_size(ctrl_sz).when(prefs.keymap == kp, |b| b.primary())
                                     .on_click(cx.listener(move |this, _, _, cx| { this.store.update(cx, |st, _| { st.prefs.keymap = kp; st.save_prefs(); }); cx.emit(WorkbenchActionEvent::PreferencesChanged); }))
                             }))),
                 )
@@ -619,6 +616,7 @@ impl Panel for ExtensionWorkbenchPanel {
     fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         tab_title_with_icon(resolve_icon(self.manifest.display_icon()), self.manifest.name.clone())
     }
+    fn inner_padding(&self, _: &App) -> bool { false }
 }
 
 impl Render for ExtensionWorkbenchPanel {
