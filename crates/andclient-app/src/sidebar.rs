@@ -422,7 +422,7 @@ impl PrimarySideBarPanel {
             }
         }
 
-        let border = cx.theme().border;
+        let _border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let ctrl_sz = control_size(self.store.read(cx).prefs.density);
 
@@ -433,8 +433,6 @@ impl PrimarySideBarPanel {
                 v_flex()
                     .p_2p5()
                     .gap_2()
-                    .border_b_1()
-                    .border_color(border)
                     .child(
                         h_flex()
                             .gap_1p5()
@@ -621,7 +619,7 @@ impl PrimarySideBarPanel {
                     _ => {}
                 }
             }))
-            .child(div().p_2().border_b_1().border_color(border).child(Input::new(&self.db_filter_input).with_size(ctrl_sz).focus_bordered(false)))
+            .child(div().p_2().child(Input::new(&self.db_filter_input).with_size(ctrl_sz).focus_bordered(false)))
             .child(
                 v_flex()
                     .flex_1()
@@ -964,7 +962,7 @@ impl PrimarySideBarPanel {
 
         let ctrl_sz = control_size(self.store.read(cx).prefs.density);
         let action_bar = h_flex()
-            .px_2().py_1p5().gap_1p5().flex_wrap().border_b_1().border_color(border)
+            .px_2().py_1p5().gap_1p5().flex_wrap()
             .children(view.actions.into_iter().map(|act| {
                 let cmd_id = act.command_id.clone();
                 let (handler, target) = self
@@ -1033,8 +1031,6 @@ impl PrimarySideBarPanel {
             .child(body)
             .child(
                 v_flex()
-                    .border_t_1()
-                    .border_color(border)
                     .px_2()
                     .py_1p5()
                     .gap_1()
@@ -1147,8 +1143,6 @@ impl Render for PrimarySideBarPanel {
                     .px_3()
                     .gap_2()
                     .items_center()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
                     .bg(cx.theme().tab_bar)
                     .child(Icon::new(hdr_icon).small().text_color(cx.theme().muted_foreground))
                     .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().foreground).child(hdr_label)),

@@ -758,7 +758,6 @@ impl WorkbenchShell {
         let border_w = px(if focused_left && ring_px > 0.0 { ring_px } else { 1.0 });
         let border_col = if focused_left && ring_px > 0.0 { cx.theme().ring } else { cx.theme().border };
         let bg = cx.theme().sidebar;
-        let divider_col = cx.theme().border;
         let active_box_col = if prefs.high_contrast && prefs.dark_mode {
             Hsla::from(rgba(0xf59e0bff)) // crisp amber active icon frame
         } else {
@@ -794,13 +793,11 @@ impl WorkbenchShell {
                     .h_full()
                     .bg(bg)
                     .when(left_open, |el| {
-                        el.relative()
-                            .when(gapped, |e| e.rounded_l(px(radius)))
+                        el.when(gapped, |e| e.rounded_l(px(radius)))
                             .border_t(border_w)
                             .border_l(border_w)
                             .border_b(border_w)
                             .border_color(border_col)
-                            .child(div().absolute().top_0().bottom_0().right_0().w(px(1.)).bg(divider_col))
                     })
                     .when(!left_open, |el| {
                         el.when(gapped, |e| e.rounded(px(radius)))
@@ -827,7 +824,7 @@ impl WorkbenchShell {
                                         .border_color(active_box_col)
                                 })
                                 .when(!active, |el| {
-                                    el.hover(|s| s.bg(divider_col.opacity(0.28)))
+                                    el.hover(|s| s.bg(cx.theme().border.opacity(0.28)))
                                 })
                                 .child(
                                     Button::new(SharedString::from(format!("rail-{key}")))
@@ -1081,7 +1078,7 @@ impl WorkbenchShell {
                     .w(px(620.)).max_h(px(480.)).bg(cx.theme().popover).border_1().border_color(cx.theme().border).rounded_lg().shadow_lg().overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
-                        div().p_2().border_b_1().border_color(cx.theme().border).child(
+                        div().p_2().child(
                             h_flex()
                                 .h(px(36.))
                                 .px_2p5()
@@ -1288,6 +1285,7 @@ impl Render for WorkbenchShell {
 
         v_flex()
             .size_full()
+            .overflow_hidden()
             .relative()
             .bg(cx.theme().background)
             .on_action(cx.listener(|this, _: &OpenPalette, _, cx| {
@@ -1380,13 +1378,15 @@ impl Render for WorkbenchShell {
                 ),
             )
             .child(
-                h_flex().flex_1().min_h_0()
+                h_flex().flex_1().min_h_0().overflow_hidden()
                     .when(prefs.show_activity_bar, |el| el.child(self.render_activity_bar(cx)))
-                    .child(div().flex_1().min_w_0().h_full().child(self.dock_area.clone())),
+                    .child(div().flex_1().min_w_0().h_full().overflow_hidden().child(self.dock_area.clone())),
             )
             .when(prefs.show_status_bar, |el| {
                 el.child(
                     StatusBar::new()
+                        .flex_none()
+                        .h(px(28.))
                         .left(
                             h_flex().gap_2p5().items_center()
                                 .child(h_flex().gap_1p5().items_center()

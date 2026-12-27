@@ -1,6 +1,7 @@
 //! Custom DockArea & TabGroup renderer so every panel's outer rounded border wraps
-//! its header/tab bar AND body together as one seamless unit, with curved volcano active tabs,
-//! hover-only close buttons, invisible wide resize handles, and fullscreen zoom controls.
+//! its header/tab bar AND body together as one seamless unit, with real concave Bézier
+//! volcano active tabs, hover-only close buttons, zero vertical tab dividers,
+//! invisible wide resize handles, and fullscreen zoom controls.
 
 use crate::state::WorkbenchStore;
 use gpui_kit::assets::IconName as LucideIcon;
@@ -48,7 +49,7 @@ impl DockAreaRenderer for WorkbenchDockSkin {
             .bg(cx.theme().background)
     }
 
-    /// Completely invisible at rest; reveals a clean glowing accent bar across a generous hit zone on hover/drag.
+    /// Completely invisible at rest; reveals a clean glowing accent bar across a zero-footprint 10px hit zone on hover/drag.
     fn render_split_handle(
         &self,
         handle: &ResizeHandleContext,
@@ -171,8 +172,94 @@ fn tab_label(panel: &Arc<dyn BasePanelView>, window: &mut Window, cx: &mut App) 
     }
 }
 
+/// Cubic Bézier quarter-circle arc helper matching smooth volcano/folder tab flares.
+fn quarter_circle_to(
+    path: &mut PathBuilder,
+    from: Point<Pixels>,
+    corner: Point<Pixels>,
+    to: Point<Pixels>,
+) {
+    const K: f32 = 0.552_284_8;
+    path.cubic_bezier_to(to, from + (corner - from) * K, to + (corner - to) * K);
+}
+
+/// Paints a smooth concave outward-flaring volcano tab fill + crisp open-bottom curved contour.
+fn volcano_tab_shape(is_first: bool, radius: Pixels, bg: Hsla, stroke_col: Hsla) -> impl IntoElement {
+    let curve = radius.min(px(10.)).max(px(4.));
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let left = bounds.origin.x;
+            let right = left + bounds.size.width;
+            let top = bounds.origin.y;
+            let bottom = top + bounds.size.height;
+            let r = radius.min((bounds.size.height * 0.36).max(px(4.)));
+
+            let tab_left = if is_first { left } else { left + curve };
+            let tab_right = right - curve;
+
+            if tab_right <= tab_left + r * 1.5 {
+                return;
+            }
+
+            // 1. Filled volcano body matching panel surface below
+            let mut fill = PathBuilder::fill();
+            if is_first {
+                fill.move_to(point(left, bottom));
+                fill.line_to(point(left, top));
+                fill.line_to(point(tab_right - r, top));
+                quarter_circle_to(&mut fill, point(tab_right - r, top), point(tab_right, top), point(tab_right, top + r));
+                fill.line_to(point(tab_right, bottom - curve));
+                quarter_circle_to(&mut fill, point(tab_right, bottom - curve), point(tab_right, bottom), point(right, bottom));
+                fill.line_to(point(left, bottom));
+            } else {
+                fill.move_to(point(left, bottom));
+                quarter_circle_to(&mut fill, point(left, bottom), point(tab_left, bottom), point(tab_left, bottom - curve));
+                fill.line_to(point(tab_left, top + r));
+                quarter_circle_to(&mut fill, point(tab_left, top + r), point(tab_left, top), point(tab_left + r, top));
+                fill.line_to(point(tab_right - r, top));
+                quarter_circle_to(&mut fill, point(tab_right - r, top), point(tab_right, top), point(tab_right, top + r));
+                fill.line_to(point(tab_right, bottom - curve));
+                quarter_circle_to(&mut fill, point(tab_right, bottom - curve), point(tab_right, bottom), point(right, bottom));
+            }
+            fill.close();
+            if let Ok(path) = fill.build() {
+                window.paint_path(path, bg);
+            }
+
+            // 2. Open-bottom crisp curve outline (merges seamlessly into panel body with no bottom border!)
+            let mut stroke = PathBuilder::stroke(px(1.));
+            if is_first {
+                // Skip flat top edge on first tab because outer panel frame already draws it
+                stroke.move_to(point(tab_right - r, top + px(0.5)));
+                quarter_circle_to(&mut stroke, point(tab_right - r, top + px(0.5)), point(tab_right, top + px(0.5)), point(tab_right, top + r));
+                stroke.line_to(point(tab_right, bottom - curve));
+                quarter_circle_to(&mut stroke, point(tab_right, bottom - curve), point(tab_right, bottom - px(0.5)), point(right, bottom - px(0.5)));
+            } else {
+                stroke.move_to(point(left, bottom - px(0.5)));
+                quarter_circle_to(&mut stroke, point(left, bottom - px(0.5)), point(tab_left, bottom - px(0.5)), point(tab_left, bottom - curve));
+                stroke.line_to(point(tab_left, top + r));
+                quarter_circle_to(&mut stroke, point(tab_left, top + r), point(tab_left, top + px(0.5)), point(tab_left + r, top + px(0.5)));
+                stroke.line_to(point(tab_right - r, top + px(0.5)));
+                quarter_circle_to(&mut stroke, point(tab_right - r, top + px(0.5)), point(tab_right, top + px(0.5)), point(tab_right, top + r));
+                stroke.line_to(point(tab_right, bottom - curve));
+                quarter_circle_to(&mut stroke, point(tab_right, bottom - curve), point(tab_right, bottom - px(0.5)), point(right, bottom - px(0.5)));
+            }
+            if let Ok(path) = stroke.build() {
+                window.paint_path(path, stroke_col);
+            }
+        },
+    )
+    .absolute()
+    .top_0()
+    .bottom_0()
+    .when(is_first, |el| el.left_0())
+    .when(!is_first, |el| el.left(-curve))
+    .right(-curve)
+}
+
 impl TabGroupRenderer for WorkbenchTabGroupSkin {
-    /// Outer rounded panel frame wrapping BOTH the tab header strip AND body as ONE container!
+    /// Outer rounded panel frame wrapping BOTH the tab header strip AND body as ONE container.
     fn frame(&self, group: &TabGroupContext, _: &mut Window, cx: &mut App) -> Stateful<Div> {
         let (radius, gap_px, gapped, ring_px, show_act, focused_pane) = {
             let st = self.store.read(cx);
@@ -205,7 +292,7 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
             .id(("wb-tab-group", node_id))
             .bg(cx.theme().secondary)
             .when(is_left_sb && show_act, |el| {
-                // Fuse seamlessly onto the right edge of the Activity Bar!
+                // Fuse seamlessly onto the right edge of the Activity Bar with zero seam border
                 el.when(gapped, |e| {
                     e.my(px(gap_half))
                         .mr(px(gap_half))
@@ -245,8 +332,8 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
         div().id("wb-tab-content-frame").min_h_0().size_full()
     }
 
-    /// Renders tabs cleanly inside the panel's top edge with curved volcano active tab,
-    /// hover-only close buttons, drag-to-split support, and right-side maximize/zoom button.
+    /// Renders tabs cleanly inside the panel's top edge with real concave volcano curves,
+    /// zero vertical divider ticks, hover-only close buttons, and right-side zoom button.
     fn render_tab_bar(
         &self,
         group: &TabGroupContext,
@@ -265,16 +352,16 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
             (st.prefs.volcano_tabs, st.prefs.radius_px)
         };
         let active_ix = group.active_ix().min(panels.len().saturating_sub(1));
-        let tab_r = (radius * 0.9).clamp(0.0, 10.0);
+        let tab_r = px(radius.clamp(4.0, 12.0));
         let strip_bg = cx.theme().tab_bar;
         let active_bg = cx.theme().secondary;
-        let border_col = cx.theme().border;
+        let subtle_line = cx.theme().border.opacity(0.65);
+        let curve_line = subtle_line;
         let ring_col = cx.theme().ring;
         let fg = cx.theme().foreground;
         let muted = cx.theme().tab_foreground;
         let zoomed = group.is_zoomed();
 
-        // Single non-editor panel like Inspector shows a clean header strip without close button.
         let is_single_inspector = panels.len() == 1 && panels[0].panel_name(cx) == "inspector";
         let group_rc = Rc::new(group.clone());
 
@@ -297,52 +384,44 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
                 .id(tab_gid.clone())
                 .group(tab_gid.clone())
                 .relative()
-                .h_full()
                 .px_3()
                 .gap_2()
                 .items_center()
                 .cursor_pointer()
                 .flex_shrink_0()
                 .text_xs()
-                .when(is_active, |el| {
-                    el.bg(active_bg)
-                        .text_color(fg)
-                        .font_weight(FontWeight::MEDIUM)
-                        // Active tab opens seamlessly into body (no bottom border!)
-                        .when(volcano, |e| {
-                            e.when(ix == 0, |first| {
-                                // First tab hugs top-left corner of outer frame with no double top border
-                                first
-                                    .rounded_tr(px(tab_r))
-                                    .border_r_1()
-                                    .border_color(border_col)
-                            })
-                            .when(ix > 0, |mid| {
-                                // Non-first active tab curves on both top corners and drops cleanly into body
-                                mid.mt(px(3.))
-                                    .rounded_t(px(tab_r))
-                                    .border_l_1()
-                                    .border_t_1()
-                                    .border_r_1()
-                                    .border_color(border_col)
-                            })
-                        })
-                        .when(!volcano, |e| {
-                            e.border_t_2()
-                                .border_color(ring_col)
-                                .when(ix > 0, |m| {
-                                    m.child(div().absolute().top_0().bottom_0().left_0().w(px(1.)).bg(border_col))
-                                })
-                                .child(div().absolute().top_0().bottom_0().right_0().w(px(1.)).bg(border_col))
-                        })
+                .when(volcano, |el| {
+                    el.when(is_active, |e| {
+                        e.h(if ix == 0 { px(38.) } else { px(34.) })
+                            .text_color(fg)
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(volcano_tab_shape(ix == 0, tab_r, active_bg, curve_line))
+                    })
+                    .when(!is_active, |e| {
+                        e.h_full()
+                            .text_color(muted)
+                            .border_b_1()
+                            .border_color(subtle_line)
+                            .hover(|s| s.text_color(fg).bg(active_bg.opacity(0.45)))
+                    })
                 })
-                .when(!is_active, |el| {
-                    el.bg(strip_bg)
-                        .text_color(muted)
-                        .border_b_1()
-                        .border_color(border_col)
-                        .child(div().absolute().top(px(6.)).bottom(px(6.)).right_0().w(px(1.)).bg(border_col.opacity(0.35)))
-                        .hover(|s| s.text_color(fg).bg(active_bg.opacity(0.45)))
+                .when(!volcano, |el| {
+                    // Clean 4-sided rounded pill tab — zero one-sided top stripe!
+                    el.h(px(28.))
+                        .my(px(5.))
+                        .rounded_md()
+                        .border_1()
+                        .when(is_active, |e| {
+                            e.bg(active_bg)
+                                .border_color(ring_col)
+                                .text_color(fg)
+                                .font_weight(FontWeight::MEDIUM)
+                        })
+                        .when(!is_active, |e| {
+                            e.border_color(Hsla::from(rgba(0x00000000)))
+                                .text_color(muted)
+                                .hover(|s| s.text_color(fg).bg(active_bg.opacity(0.45)))
+                        })
                 })
                 .on_click(move |_, window, cx| g_sel.select_tab(ix, window, cx))
                 .when_some(drag, |el, d| {
@@ -362,17 +441,18 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
                             g_drop.drop_panel(drag.clone(), Some(ix), true, window, cx);
                         })
                 })
-                .child(title_el);
+                .child(div().relative().child(title_el));
 
             if closable {
                 let close_btn = div()
                     .id(SharedString::from(format!("wb-tab-x-{}-{}", group.node().as_u64(), ix)))
+                    .relative()
                     .size(px(18.))
                     .rounded_sm()
                     .flex()
                     .items_center()
                     .justify_center()
-                    // Close button visible on active tab; on inactive tabs reveal ONLY on hover!
+                    // Active tab keeps close visible; inactive tabs reveal close ONLY on hover
                     .when(!is_active, |e| {
                         e.opacity(0.0).group_hover(tab_gid, |s| s.opacity(1.0))
                     })
@@ -402,15 +482,15 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
                     .min_w_0()
                     .overflow_x_scroll()
                     .items_end()
+                    .when(!volcano, |el| el.px_2().gap_1().items_center())
                     .children(tabs_row)
-                    // Remaining header fill carries bottom divider cleanly to the right actions
+                    // Remaining header fill carries subtle baseline to right actions
                     .child(
                         div()
                             .flex_1()
                             .min_w(px(16.))
                             .h_full()
-                            .border_b_1()
-                            .border_color(border_col)
+                            .when(volcano, |e| e.border_b_1().border_color(subtle_line))
                             .when(group.is_droppable(), |el| {
                                 el.drag_over::<DragPanel>(|s, _, _, cx| s.bg(cx.theme().list_active))
                                     .on_drop(move |drag: &DragPanel, window, cx| {
@@ -426,8 +506,7 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
                     .px_2()
                     .gap_1()
                     .items_center()
-                    .border_b_1()
-                    .border_color(border_col)
+                    .when(volcano, |e| e.border_b_1().border_color(subtle_line))
                     .child(
                         Button::new(SharedString::from(format!(
                             "wb-zoom-{}",

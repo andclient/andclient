@@ -321,15 +321,15 @@ impl Render for PackageDetailPanel {
                 )
             })
             .child(
-                h_flex().gap_4().border_b_1().border_color(cx.theme().border)
+                h_flex().gap_2()
                     .children([("details", "DETAILS"), ("features", "FEATURES"), ("manifest", "MANIFEST")].into_iter().map(|(key, label)| {
                         let active = self.inner_tab == key;
                         div()
                             .id(SharedString::from(format!("det-tab-{key}")))
-                            .pb_2()
+                            .px_3().py_1().rounded_md().border_1()
                             .cursor_pointer()
-                            .border_b_2()
-                            .border_color(if active { cx.theme().primary } else { Hsla::from(rgba(0x00000000)) })
+                            .bg(if active { cx.theme().list_active } else { Hsla::from(rgba(0x00000000)) })
+                            .border_color(if active { cx.theme().ring } else { Hsla::from(rgba(0x00000000)) })
                             .text_xs()
                             .font_weight(FontWeight::BOLD)
                             .text_color(if active { fg } else { muted })
@@ -486,10 +486,9 @@ impl Render for SettingsPanel {
         let header = v_flex()
             .px_6()
             .pt_4()
+            .pb_3()
             .gap_3()
-            .bg(card)
-            .border_b_1()
-            .border_color(border)
+            .bg(cx.theme().tab_bar)
             .child(
                 h_flex()
                     .gap_3()
@@ -580,14 +579,14 @@ impl Render for SettingsPanel {
                     .items_center()
                     .child(
                         h_flex()
-                            .gap_5()
+                            .gap_2()
                             .children([("user", "User"), ("workspace", "Workspace")].into_iter().map(|(key, label)| {
                                 let active = self.scope == key;
                                 div()
                                     .id(SharedString::from(format!("set-scope-{key}")))
-                                    .pb_2()
+                                    .px_3().py_1().rounded_md().border_1()
                                     .cursor_pointer()
-                                    .border_b_2()
+                                    .bg(if active { sel_bg } else { Hsla::from(rgba(0x00000000)) })
                                     .border_color(if active { ring } else { Hsla::from(rgba(0x00000000)) })
                                     .text_sm()
                                     .font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL })
@@ -622,8 +621,6 @@ impl Render for SettingsPanel {
             .flex_shrink_0()
             .h_full()
             .overflow_y_scroll()
-            .border_r_1()
-            .border_color(border)
             .p_3()
             .gap_0p5()
             .bg(cx.theme().tab_bar)
@@ -691,7 +688,7 @@ impl Render for SettingsPanel {
                 .h_full()
                 .child(
                     h_flex()
-                        .px_4().py_2().justify_between().items_center().border_b_1().border_color(border).bg(cx.theme().tab_bar)
+                        .px_4().py_2().justify_between().items_center().bg(cx.theme().tab_bar)
                         .child(div().text_xs().text_color(muted).child("Read-only effective configuration JSON (edit controls in UI mode)"))
                         .child(Button::new("set-json-copy").icon(LucideIcon::Copy).label("Copy JSON").ghost().xsmall().on_click(cx.listener(|this, _, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(this.json_editor.read(cx).value().to_string()));
@@ -991,7 +988,7 @@ impl Render for SettingsPanel {
             // 6. Updates & Releases
             if show_section("updates") && self.matches_query("Updates Releases", "Check release manifest downloads") {
                 content = content.child(
-                    v_flex().gap_2().pt_2().border_t_1().border_color(border)
+                    v_flex().gap_2().pt_2()
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Application: Updates & Releases"))
                         .child(div().text_xs().text_color(muted).child(release_status))
                         .child(h_flex().gap_2()
@@ -1062,7 +1059,7 @@ impl Render for SettingsPanel {
                             }),
                         )
                         .into_any_element(),
-                        _ => v_flex().gap_1().pb_3().border_b_1().border_color(border.opacity(0.45))
+                        _ => v_flex().gap_1().pb_3()
                             .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(full_title))
                             .child(div().text_xs().text_color(muted).child(field.description.clone()))
                             .child(div().px_2p5().py_1().rounded_md().bg(cx.theme().background).border_1().border_color(cx.theme().input).text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(fg).child(cur_str))
@@ -1116,10 +1113,12 @@ fn tree_item(
         .pl(px(10.0 + depth as f32 * 14.0))
         .pr_2()
         .py_1p5()
-        .rounded_sm()
+        .rounded_md()
+        .border_1()
+        .border_color(if active { ring } else { Hsla::from(rgba(0x00000000)) })
         .items_center()
         .cursor_pointer()
-        .when(active, |el| el.bg(sel_bg).border_l_2().border_color(ring))
+        .when(active, |el| el.bg(sel_bg))
         .hover(|s| s.bg(sel_bg.opacity(0.65)))
         .on_click(on_click)
         .child(div().text_xs().font_weight(if active { FontWeight::SEMIBOLD } else { FontWeight::NORMAL }).text_color(if active { fg } else { muted }).truncate().child(label.to_string()))
@@ -1131,7 +1130,7 @@ fn setting_check_row(
     description: &str,
     checked: bool,
     fg: Hsla,
-    muted: Hsla,
+    _muted: Hsla,
     on_click: impl Fn(&bool, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     v_flex()
@@ -1143,7 +1142,6 @@ fn setting_check_row(
                 .label(description.to_string())
                 .on_click(on_click),
         )
-        .child(div().text_xs().text_color(muted).child(if checked { "Enabled" } else { "Disabled" }))
 }
 
 fn setting_options_row<I, E>(

@@ -204,8 +204,6 @@ impl Render for WelcomePanel {
                     .child(
                         v_flex()
                             .pt_4()
-                            .border_t_1()
-                            .border_color(cx.theme().border)
                             .gap_2p5()
                             .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("COLOR THEME & KEYMAP PROFILE"))
                             .child(
@@ -480,8 +478,6 @@ impl Render for TableBrowserPanel {
                     .py_2()
                     .gap_2()
                     .bg(bar_bg)
-                    .border_b_1()
-                    .border_color(border)
                     .items_center()
                     .flex_wrap()
                     .child(Icon::new(LucideIcon::Funnel).small().text_color(muted))
@@ -537,8 +533,7 @@ impl Render for TableBrowserPanel {
                     .px_3()
                     .py_1p5()
                     .gap_2()
-                    .border_b_1()
-                    .border_color(border)
+                    .bg(bar_bg)
                     .items_center()
                     .justify_between()
                     .flex_wrap()
@@ -781,7 +776,7 @@ impl Render for SqlConsolePanel {
         };
         let has_result = !self.table_state.read(cx).delegate().result.columns.is_empty();
         let ctrl_sz = control_size(density);
-        let border = cx.theme().border;
+        let _border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
 
         v_flex()
@@ -793,8 +788,6 @@ impl Render for SqlConsolePanel {
                     .px_3()
                     .py_1p5()
                     .gap_2()
-                    .border_b_1()
-                    .border_color(border)
                     .bg(cx.theme().tab_bar)
                     .items_center()
                     .justify_between()
@@ -856,7 +849,7 @@ impl Render for SqlConsolePanel {
                                 .child(div().size_full().child(Editor::new(&self.editor).size_full().bordered(false))),
                         )
                         .child(
-                            resizable_panel().child(div().size_full().border_t_1().border_color(border).child(if !has_result && !self.json_mode {
+                            resizable_panel().child(div().size_full().child(if !has_result && !self.json_mode {
                                 v_flex()
                                     .size_full()
                                     .items_center()
@@ -989,7 +982,7 @@ impl Render for ApiClientPanel {
             )
         };
         let ctrl_sz = control_size(density);
-        let border = cx.theme().border;
+        let _border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let warn = cx.theme().warning;
 
@@ -1004,8 +997,6 @@ impl Render for ApiClientPanel {
                         .py_2()
                         .gap_2()
                         .bg(cx.theme().tab_bar)
-                        .border_b_1()
-                        .border_color(warn)
                         .items_center()
                         .justify_between()
                         .child(
@@ -1034,8 +1025,6 @@ impl Render for ApiClientPanel {
                     .p_2()
                     .gap_2()
                     .bg(cx.theme().tab_bar)
-                    .border_b_1()
-                    .border_color(border)
                     .items_center()
                     .child(
                         Button::new("api-method")
@@ -1071,7 +1060,7 @@ impl Render for ApiClientPanel {
                             resizable_panel().size(px(160.)).child(div().size_full().child(Editor::new(&self.body_editor).size_full().bordered(false))),
                         )
                         .child(
-                            resizable_panel().child(div().size_full().border_t_1().border_color(border).child(Editor::new(&self.response_editor).size_full().readonly(true).bordered(false))),
+                            resizable_panel().child(div().size_full().child(Editor::new(&self.response_editor).size_full().readonly(true).bordered(false))),
                         ),
                 ),
             )
@@ -1141,7 +1130,7 @@ impl Panel for InspectorPanel {
 impl Render for InspectorPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let is_empty = matches!(self.store.read(cx).inspector, InspectorPayload::Message { .. });
-        let border = cx.theme().border;
+        let _border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
 
         v_flex()
@@ -1154,8 +1143,6 @@ impl Render for InspectorPanel {
                         .h(px(34.))
                         .px_3()
                         .bg(cx.theme().tab_bar)
-                        .border_b_1()
-                        .border_color(border)
                         .items_center()
                         .justify_between()
                         .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().foreground).truncate().child(self.heading.clone()))
@@ -1235,7 +1222,7 @@ impl Panel for OutputPanel {
 
 impl Render for OutputPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
+        let _border = cx.theme().border;
         v_flex()
             .size_full()
             .bg(cx.theme().secondary)
@@ -1245,8 +1232,6 @@ impl Render for OutputPanel {
                     .px_2()
                     .py_1()
                     .bg(cx.theme().tab_bar)
-                    .border_b_1()
-                    .border_color(border)
                     .justify_end()
                     .gap_1()
                     .child(
@@ -1318,7 +1303,7 @@ impl Panel for ProblemsPanel {
 
 impl Render for ProblemsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let border = cx.theme().border;
+        let _border = cx.theme().border;
         v_flex()
             .size_full()
             .bg(cx.theme().secondary)
@@ -1328,8 +1313,6 @@ impl Render for ProblemsPanel {
                     .px_2()
                     .py_1()
                     .bg(cx.theme().tab_bar)
-                    .border_b_1()
-                    .border_color(border)
                     .justify_end()
                     .child(
                         Button::new("prob-clear")
@@ -1398,7 +1381,7 @@ impl Panel for McpPanel {
 impl Render for McpPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let _ = self.focus_slot;
-        let border = cx.theme().border;
+        let _border = cx.theme().border;
         v_flex()
             .size_full()
             .bg(cx.theme().secondary)
@@ -1408,8 +1391,6 @@ impl Render for McpPanel {
                     .px_2()
                     .py_1()
                     .bg(cx.theme().tab_bar)
-                    .border_b_1()
-                    .border_color(border)
                     .justify_between()
                     .items_center()
                     .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Built-in MCP JSON-RPC 2.0 stdio server (`andclient mcp serve`)"))

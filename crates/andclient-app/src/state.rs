@@ -169,7 +169,7 @@ pub fn builtin_themes() -> &'static [BuiltinThemeSpec] {
         BuiltinThemeSpec {
             name: "High Contrast",
             dark: true, high_contrast: true,
-            background: 0x000000ff, surface: 0x000000ff, elevated: 0x080c12ff, tab_bar: 0x000000ff,
+            background: 0x000000ff, surface: 0x060a10ff, elevated: 0x0f1622ff, tab_bar: 0x000000ff,
             border: 0x6fc3dfff, input_border: 0x6fc3dfff, foreground: 0xffffffff, muted_fg: 0xd1d5dbff,
             primary: 0x2563ebff, primary_hover: 0x3b82f6ff, primary_active: 0x1d4ed8ff,
             ring: 0xf59e0bff, selection: 0x04395eff, button_bg: 0x0c1118ff,
