@@ -1,7 +1,9 @@
 //! Core models, SQL safety guards, filter query builders, exporters, manifest registry, and memory diagnostics.
 
 pub mod registry;
+pub mod spatial;
 pub use registry::*;
+pub use spatial::*;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -131,9 +133,24 @@ pub enum CellValue {
     Bool(bool),
     Int(i64),
     Float(f64),
+    Decimal(String),
     Text(String),
+    Temporal(String),
+    Uuid(String),
+    Network(String),
     Bytes(Vec<u8>),
     Json(Value),
+    Geometry {
+        wkt: String,
+        #[serde(default)]
+        srid: Option<u32>,
+        #[serde(default)]
+        summary: String,
+        #[serde(default)]
+        geojson: Option<Value>,
+        #[serde(default)]
+        bbox: Option<[f64; 4]>,
+    },
 }
 
 impl CellValue {
@@ -143,9 +160,22 @@ impl CellValue {
             Self::Bool(b) => b.to_string(),
             Self::Int(i) => i.to_string(),
             Self::Float(f) => format!("{f}"),
-            Self::Text(s) => s.clone(),
-            Self::Bytes(b) => format!("0x{}", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+            Self::Decimal(s) | Self::Text(s) | Self::Temporal(s) | Self::Uuid(s) | Self::Network(s) => s.clone(),
+            Self::Bytes(b) => {
+                let take = b.len().min(32);
+                let hex = b[..take].iter().map(|x| format!("{x:02x}")).collect::<String>();
+                if b.len() > 32 { format!("0x{hex}… ({} B)", b.len()) } else { format!("0x{hex}") }
+            }
             Self::Json(v) => v.to_string(),
+            Self::Geometry { summary, wkt, srid, .. } => {
+                if !summary.is_empty() {
+                    summary.clone()
+                } else if let Some(sr) = srid {
+                    format!("{wkt} · SRID {sr}")
+                } else {
+                    wkt.clone()
+                }
+            }
         }
     }
 
@@ -155,9 +185,12 @@ impl CellValue {
             Self::Bool(b) => Value::Bool(*b),
             Self::Int(i) => Value::Number((*i).into()),
             Self::Float(f) => serde_json::Number::from_f64(*f).map(Value::Number).unwrap_or(Value::Null),
-            Self::Text(s) => Value::String(s.clone()),
+            Self::Decimal(s) | Self::Text(s) | Self::Temporal(s) | Self::Uuid(s) | Self::Network(s) => Value::String(s.clone()),
             Self::Bytes(_b) => Value::String(self.display()),
             Self::Json(v) => v.clone(),
+            Self::Geometry { geojson, wkt, srid, .. } => geojson.clone().unwrap_or_else(|| {
+                serde_json::json!({ "wkt": wkt, "srid": srid })
+            }),
         }
     }
 
@@ -167,9 +200,17 @@ impl CellValue {
             Self::Bool(b) => if *b { "1".to_string() } else { "0".to_string() },
             Self::Int(i) => i.to_string(),
             Self::Float(f) => format!("{f}"),
-            Self::Text(s) => format!("'{}'", s.replace('\'', "''")),
+            Self::Decimal(s) => s.clone(),
+            Self::Text(s) | Self::Temporal(s) | Self::Uuid(s) | Self::Network(s) => format!("'{}'", s.replace('\'', "''")),
             Self::Bytes(b) => format!("X'{}'", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
             Self::Json(v) => format!("'{}'", v.to_string().replace('\'', "''")),
+            Self::Geometry { wkt, srid, .. } => {
+                let esc = wkt.replace('\'', "''");
+                match srid {
+                    Some(sr) => format!("ST_GeomFromText('{esc}', {sr})"),
+                    None => format!("ST_GeomFromText('{esc}')"),
+                }
+            }
         }
     }
 
@@ -180,13 +221,36 @@ impl CellValue {
         match prev {
             Self::Int(_) => raw.trim().parse::<i64>().map(Self::Int).unwrap_or_else(|_| Self::Text(raw.to_string())),
             Self::Float(_) => raw.trim().parse::<f64>().map(Self::Float).unwrap_or_else(|_| Self::Text(raw.to_string())),
+            Self::Decimal(_) => Self::Decimal(raw.trim().to_string()),
             Self::Bool(_) => match raw.trim().to_ascii_lowercase().as_str() {
                 "true" | "1" | "yes" => Self::Bool(true),
                 "false" | "0" | "no" => Self::Bool(false),
                 _ => Self::Text(raw.to_string()),
             },
             Self::Json(_) => serde_json::from_str::<Value>(raw).map(Self::Json).unwrap_or_else(|_| Self::Text(raw.to_string())),
-            _ => Self::Text(raw.to_string()),
+            Self::Geometry { srid, .. } => Self::Geometry {
+                wkt: raw.trim().to_string(),
+                srid: *srid,
+                summary: raw.trim().to_string(),
+                geojson: None,
+                bbox: None,
+            },
+            Self::Uuid(_) => Self::Uuid(raw.trim().to_string()),
+            Self::Temporal(_) => Self::Temporal(raw.trim().to_string()),
+            Self::Network(_) => Self::Network(raw.trim().to_string()),
+            _ => {
+                if spatial::is_wkt_geometry(raw) {
+                    Self::Geometry {
+                        wkt: raw.trim().to_string(),
+                        srid: Some(4326),
+                        summary: raw.trim().to_string(),
+                        geojson: None,
+                        bbox: None,
+                    }
+                } else {
+                    Self::Text(raw.to_string())
+                }
+            }
         }
     }
 }
@@ -340,13 +404,8 @@ impl QueryResult {
             let vals = row
                 .iter()
                 .map(|c| match c {
-                    CellValue::Null => "NULL".to_string(),
                     CellValue::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
-                    CellValue::Int(i) => i.to_string(),
-                    CellValue::Float(f) => format!("{f}"),
-                    CellValue::Text(s) => format!("'{}'", s.replace('\'', "''")),
-                    CellValue::Json(v) => format!("'{}'", v.to_string().replace('\'', "''")),
-                    CellValue::Bytes(b) => format!("X'{}'", b.iter().map(|x| format!("{x:02x}")).collect::<String>()),
+                    other => other.to_sql_literal(),
                 })
                 .collect::<Vec<_>>()
                 .join(", ");
@@ -620,11 +679,56 @@ pub fn save_json<T: Serialize>(path: &Path, value: &T) -> Result<(), CoreError> 
     Ok(())
 }
 
+/// Returns total resident memory (MB) for `andclient` PLUS all descendant child processes
+/// (drivers, embedded runtimes, PTY shells). Cached for 2 seconds so calling from UI render
+/// never allocates `sysinfo::System` at 60 FPS!
 pub fn process_rss_mb() -> f64 {
-    let mut sys = System::new();
-    let pid = Pid::from_u32(std::process::id());
-    sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
-    sys.process(pid).map(|p| p.memory() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0)
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    static CACHE: OnceLock<Mutex<(Instant, f64, System)>> = OnceLock::new();
+    let cell = CACHE.get_or_init(|| {
+        let mut sys = System::new();
+        let val = sample_tree_mb(&mut sys);
+        Mutex::new((Instant::now(), val, sys))
+    });
+    if let Ok(mut guard) = cell.lock() {
+        if guard.0.elapsed() >= Duration::from_secs(2) {
+            let val = sample_tree_mb(&mut guard.2);
+            guard.0 = Instant::now();
+            guard.1 = val;
+        }
+        return guard.1;
+    }
+    0.0
+}
+
+fn sample_tree_mb(sys: &mut System) -> f64 {
+    let my_pid = Pid::from_u32(std::process::id());
+    sys.refresh_processes(ProcessesToUpdate::All, true);
+    let mut tree = std::collections::BTreeSet::new();
+    tree.insert(my_pid);
+    // Collect direct & transitive child processes (e.g., shell PTYs, spawned drivers)
+    loop {
+        let mut added = false;
+        for (pid, proc_info) in sys.processes() {
+            if let Some(parent) = proc_info.parent() {
+                if tree.contains(&parent) && tree.insert(*pid) {
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+    let mut total_bytes = 0u64;
+    for pid in tree {
+        if let Some(p) = sys.process(pid) {
+            total_bytes = total_bytes.saturating_add(p.memory());
+        }
+    }
+    total_bytes as f64 / (1024.0 * 1024.0)
 }
 
 #[derive(Debug, Clone, Deserialize)]

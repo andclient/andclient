@@ -129,3 +129,35 @@ fn sqlite_transactional_crud_and_rollback_and_cell_parsing() {
     profile.read_only = true;
     assert!(hub.execute_batch_dml(&profile, &stmts).is_err());
 }
+
+#[test]
+fn sqlite_spatial_wkb_geofence_and_row_estimate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("geo.db");
+    let profile = create_sample_sqlite_db(&db_path).unwrap();
+    let hub = DriverHub::new().unwrap();
+
+    hub.execute_sql(&profile, "CREATE TABLE geofences(id INTEGER PRIMARY KEY, name TEXT, zone GEOMETRY, created_at DATETIME)").unwrap();
+    // Insert WKB MySQL-style SRID=4326 Point via hex blob
+    let mut mysql_pt = Vec::new();
+    mysql_pt.extend_from_slice(&4326u32.to_le_bytes());
+    mysql_pt.push(1);
+    mysql_pt.extend_from_slice(&1u32.to_le_bytes());
+    mysql_pt.extend_from_slice(&77.2090f64.to_le_bytes());
+    mysql_pt.extend_from_slice(&28.6139f64.to_le_bytes());
+    let hex_lit: String = mysql_pt.iter().map(|b| format!("{b:02x}")).collect();
+    hub.execute_sql(&profile, &format!("INSERT INTO geofences (name, zone, created_at) VALUES ('HQ', X'{hex_lit}', '2026-12-27 12:00:00')")).unwrap();
+
+    let res = hub.execute_sql(&profile, "SELECT name, zone, created_at FROM geofences").unwrap();
+    assert_eq!(res.columns[1].data_type.to_ascii_uppercase(), "GEOMETRY");
+    match &res.rows[0][1] {
+        CellValue::Geometry { srid, wkt, .. } => {
+            assert_eq!(*srid, Some(4326));
+            assert!(wkt.starts_with("POINT (77.209 28.6139)"));
+        }
+        other => panic!("Expected Geometry cell, got {other:?}"),
+    }
+    assert!(res.rows[0][1].to_sql_literal().starts_with("ST_GeomFromText('POINT"));
+    assert_eq!(hub.estimate_row_count(&profile, "main", "geofences"), Some(1));
+    assert!(process_rss_mb() < 200.0);
+}

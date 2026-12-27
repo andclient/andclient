@@ -311,6 +311,8 @@ pub struct TableBrowserPanel {
     status: String,
     selection_label: String,
     filter_sug_target: Option<&'static str>, // "where" | "order"
+    row_estimate: Option<u64>,
+    json_dirty: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -367,6 +369,8 @@ impl TableBrowserPanel {
             status: "Ready".to_string(),
             selection_label: "No cell".to_string(),
             filter_sug_target: None,
+            row_estimate: None,
+            json_dirty: true,
             _subs: Vec::new(),
         };
 
@@ -415,6 +419,17 @@ impl TableBrowserPanel {
                     cx.emit(WorkbenchActionEvent::InspectUpdated);
                     cx.notify();
                 }
+                GridEvent::SortChanged { column, asc } => {
+                    let engine = this.store.read(cx).find_connection(&this.conn_id).map(|c| c.engine).unwrap_or(EngineKind::Sqlite);
+                    let next_order = match asc {
+                        Some(true) => format!("{} ASC", engine.quote_ident(&column)),
+                        Some(false) => format!("{} DESC", engine.quote_ident(&column)),
+                        None => String::new(),
+                    };
+                    this.order_input.update(cx, |i, cx| i.set_value(next_order, window, cx));
+                    this.page = 0;
+                    this.reload(window, cx);
+                }
                 GridEvent::DirtyChanged(n) => {
                     this.dirty_count = n;
                     cx.notify();
@@ -425,11 +440,35 @@ impl TableBrowserPanel {
                 GridEvent::RequestSave => {
                     this.save_changes(window, cx);
                 }
+                GridEvent::StatusMessage(msg) => {
+                    cx.emit(WorkbenchActionEvent::StatusMessage(msg));
+                }
             }
         });
         panel._subs = vec![sub_where, sub_order, sub_grid];
         panel.reload(window, cx);
         panel
+    }
+
+    fn refresh_json_lazy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let preview = {
+            let res = &self.grid.read(cx).result;
+            let cap = res.rows.len().min(500);
+            let vals: Vec<serde_json::Value> = res.rows.iter().take(cap).map(|row| {
+                let mut map = serde_json::Map::new();
+                for (ci, col) in res.columns.iter().enumerate() {
+                    map.insert(col.name.clone(), row.get(ci).map(|c| c.to_json()).unwrap_or(serde_json::Value::Null));
+                }
+                serde_json::Value::Object(map)
+            }).collect();
+            let mut txt = serde_json::to_string_pretty(&vals).unwrap_or_else(|_| "[]".into());
+            if res.rows.len() > cap {
+                txt = format!("// Showing first {cap} of {} loaded rows (use Copy JSON for full page)\n{txt}", res.rows.len());
+            }
+            txt
+        };
+        self.json_dirty = false;
+        self.json_editor.update(cx, |ed, cx| ed.set_value(preview, window, cx));
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -439,41 +478,93 @@ impl TableBrowserPanel {
         };
         let hub = self.store.read(cx).hub.clone();
         self.page = 0;
-        let res = if matches!(profile.engine, EngineKind::Redis | EngineKind::Valkey) {
-            hub.fetch_redis_key(&profile, &self.table_name)
+        let is_kv = matches!(profile.engine, EngineKind::Redis | EngineKind::Valkey);
+        let schema = self.schema.clone();
+        let table = self.table_name.clone();
+        let limit = self.limit;
+        let where_clause = self.where_input.read(cx).value().to_string();
+        let order_by = self.order_input.read(cx).value().to_string();
+        let sql = if is_kv {
+            format!("GET {table}")
         } else {
-            let where_clause = self.where_input.read(cx).value().to_string();
-            let order_by = self.order_input.read(cx).value().to_string();
-            let sql = build_table_query(profile.engine, &self.schema, &self.table_name, &where_clause, &order_by, self.limit, 0);
-            hub.execute_sql(&profile, &sql)
+            build_table_query(profile.engine, &schema, &table, &where_clause, &order_by, limit, 0)
         };
+        self.status = "Loading...".to_string();
+        self.json_dirty = true;
+        let pk_cols = self.pk_cols.clone();
+        let conn_id = self.conn_id.clone();
+        let need_est = self.row_estimate.is_none() && !is_kv;
+        let weak = cx.entity().downgrade();
 
-        match res {
-            Ok(mut data) => {
-                for col in &mut data.columns {
-                    col.primary_key = self.pk_cols.iter().any(|p| p == &col.name);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = if is_kv {
+                hub.fetch_redis_key(&profile, &table)
+            } else {
+                hub.execute_sql(&profile, &sql)
+            };
+            let est = if need_est {
+                hub.estimate_row_count(&profile, &schema, &table)
+            } else {
+                None
+            };
+            let _ = tx.send((res, est));
+        });
+
+        let mut win_json = self.json_mode;
+        cx.spawn_in(window, async move |_, cx| {
+            let got = loop {
+                match rx.try_recv() {
+                    Ok(v) => break Some(v),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
                 }
-                let has_more = !matches!(profile.engine, EngineKind::Redis | EngineKind::Valkey) && data.rows.len() >= self.limit;
-                self.status = format!("{} rows · {} ms", data.rows.len(), data.elapsed_ms);
-                let json_pretty = data.to_json_pretty();
-                self.store.update(cx, |st, cx| {
-                    st.record_query_summary(&self.conn_id, &data);
-                    cx.notify();
-                });
-                self.dirty_count = 0;
-                self.grid.update(cx, |g, cx| g.set_result(data, has_more, cx));
-                self.json_editor.update(cx, |ed, cx| ed.set_value(json_pretty, window, cx));
-                cx.emit(WorkbenchActionEvent::LogsUpdated);
-            }
-            Err(e) => {
-                self.status = format!("Error: {e}");
-                self.store.update(cx, |st, cx| {
-                    st.push_problem(format!("Query error on '{}': {e}", self.table_name));
-                    cx.notify();
-                });
-                cx.emit(WorkbenchActionEvent::LogsUpdated);
-            }
-        }
+            };
+            let Some((res, est)) = got else { return };
+            let _ = weak.update_in(cx, |this, window, cx| {
+                if est.is_some() {
+                    this.row_estimate = est;
+                }
+                match res {
+                    Ok(mut data) => {
+                        for col in &mut data.columns {
+                            col.primary_key = pk_cols.iter().any(|p| p == &col.name);
+                        }
+                        let has_more = !is_kv && data.rows.len() >= limit;
+                        let est_txt = this.row_estimate.map(|n| format!(" / ~{n}")).unwrap_or_default();
+                        this.status = format!("{}{est_txt} rows · {} ms", data.rows.len(), data.elapsed_ms);
+                        this.store.update(cx, |st, cx| {
+                            st.record_query_summary(&conn_id, &data);
+                            cx.notify();
+                        });
+                        this.dirty_count = 0;
+                        this.grid.update(cx, |g, cx| {
+                            g.total_estimate = this.row_estimate;
+                            g.set_result(data, has_more, 0, cx);
+                        });
+                        win_json = this.json_mode;
+                        if win_json {
+                            this.refresh_json_lazy(window, cx);
+                        } else {
+                            this.json_dirty = true;
+                        }
+                        cx.emit(WorkbenchActionEvent::LogsUpdated);
+                    }
+                    Err(e) => {
+                        this.status = format!("Error: {e}");
+                        this.store.update(cx, |st, cx| {
+                            st.push_problem(format!("Query error on '{}': {e}", this.table_name));
+                            cx.notify();
+                        });
+                        cx.emit(WorkbenchActionEvent::LogsUpdated);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
@@ -485,20 +576,63 @@ impl TableBrowserPanel {
             return;
         }
         let next_page = self.page + 1;
+        let limit = self.limit;
         let where_clause = self.where_input.read(cx).value().to_string();
         let order_by = self.order_input.read(cx).value().to_string();
-        let sql = build_table_query(profile.engine, &self.schema, &self.table_name, &where_clause, &order_by, self.limit, next_page * self.limit);
+        let sql = build_table_query(profile.engine, &self.schema, &self.table_name, &where_clause, &order_by, limit, next_page * limit);
         let hub = self.store.read(cx).hub.clone();
-        if let Ok(more) = hub.execute_sql(&profile, &sql) {
-            let has_more = more.rows.len() >= self.limit;
-            self.page = next_page;
-            self.grid.update(cx, |g, cx| g.append_rows(more, has_more, cx));
-            let total = self.grid.read(cx).result.rows.len();
-            self.status = format!("{total} rows loaded");
-            let json_pretty = self.grid.read(cx).result.to_json_pretty();
-            self.json_editor.update(cx, |ed, cx| ed.set_value(json_pretty, window, cx));
-            cx.notify();
-        }
+        self.status = "Loading next page...".to_string();
+        let weak = cx.entity().downgrade();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = hub.execute_sql(&profile, &sql);
+            let _ = tx.send(res);
+        });
+
+        cx.spawn_in(window, async move |_, cx| {
+            let got = loop {
+                match rx.try_recv() {
+                    Ok(v) => break Some(v),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor().timer(std::time::Duration::from_millis(16)).await;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break None,
+                }
+            };
+            let Some(res) = got else { return };
+            let _ = weak.update_in(cx, |this, window, cx| {
+                match res {
+                    Ok(more) => {
+                        let has_more = more.rows.len() >= limit;
+                        this.page = next_page;
+                        this.grid.update(cx, |g, cx| g.append_rows(more, has_more, cx));
+                        let (loaded, off) = {
+                            let g = this.grid.read(cx);
+                            (g.result.rows.len(), g.page_offset)
+                        };
+                        let est_txt = this.row_estimate.map(|n| format!(" / ~{n}")).unwrap_or_default();
+                        this.status = if off > 0 {
+                            format!("rows {}..{}{est_txt}", off + 1, off + loaded)
+                        } else {
+                            format!("{loaded}{est_txt} rows")
+                        };
+                        if this.json_mode {
+                            this.refresh_json_lazy(window, cx);
+                        } else {
+                            this.json_dirty = true;
+                        }
+                    }
+                    Err(e) => {
+                        this.grid.update(cx, |g, cx| { g.loading_more = false; cx.notify(); });
+                        this.status = format!("Load failed: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn preview_dml(&mut self, cx: &mut Context<Self>) {
@@ -685,8 +819,13 @@ impl Render for TableBrowserPanel {
                         h_flex()
                             .gap_1p5()
                             .items_center()
+                            .flex_wrap()
                             .child(Button::new("tbl-mode-grid").icon(LucideIcon::Table2).label("Table").with_size(ctrl_sz).when(!self.json_mode, |b| b.primary()).when(self.json_mode, |b| b.ghost()).on_click(cx.listener(|this, _, _, cx| { this.json_mode = false; cx.notify(); })))
-                            .child(Button::new("tbl-mode-json").icon(LucideIcon::Braces).label("JSON").with_size(ctrl_sz).when(self.json_mode, |b| b.primary()).when(!self.json_mode, |b| b.ghost()).on_click(cx.listener(|this, _, _, cx| { this.json_mode = true; cx.notify(); })))
+                            .child(Button::new("tbl-mode-json").icon(LucideIcon::Braces).label("JSON").with_size(ctrl_sz).when(self.json_mode, |b| b.primary()).when(!self.json_mode, |b| b.ghost()).on_click(cx.listener(|this, _, window, cx| {
+                                this.json_mode = true;
+                                if this.json_dirty { this.refresh_json_lazy(window, cx); }
+                                cx.notify();
+                            })))
                             .child(Button::new("tbl-add-row").icon(LucideIcon::Plus).label("Row").tooltip("Insert blank row").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| this.grid.update(cx, |g, cx| g.insert_blank_row(cx)))))
                             .child(Button::new("tbl-del-row").icon(LucideIcon::Trash).label("Del").tooltip("Mark selected row(s) for deletion").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| this.grid.update(cx, |g, cx| g.toggle_delete_selected_rows(cx)))))
                             .child(Button::new("tbl-set-null").label("NULL").tooltip("Set selected cell(s) to NULL").ghost().with_size(ctrl_sz).on_click(cx.listener(|this, _, _, cx| this.grid.update(cx, |g, cx| g.set_selected_cells_null(cx)))))
@@ -900,8 +1039,10 @@ impl SqlConsolePanel {
                     st.record_query_summary(&profile.id, &data);
                     cx.notify();
                 });
-                self.grid.update(cx, |g, cx| g.set_result(data, false, cx));
-                self.json_editor.update(cx, |ed, cx| ed.set_value(json_pretty, window, cx));
+                self.grid.update(cx, |g, cx| g.set_result(data, false, 0, cx));
+                if self.json_mode {
+                    self.json_editor.update(cx, |ed, cx| ed.set_value(json_pretty, window, cx));
+                }
                 cx.emit(WorkbenchActionEvent::LogsUpdated);
             }
             Err(e) => {

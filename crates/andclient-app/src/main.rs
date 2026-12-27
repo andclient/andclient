@@ -1461,7 +1461,7 @@ impl Render for WorkbenchShell {
                                 .children(right_status.into_iter().map(|s| div().text_xs().text_color(muted).child(s.item.text)))
                                 .child(div().text_xs().text_color(muted).child(format!("{} ext · {} drv · {} thm", counts.0, counts.1, counts.2)))
                                 .child(div().text_xs().text_color(muted).child(format!("Keymap: {keymap_label}")))
-                                .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(if rss_mb <= 200.0 { muted } else { danger_col }).child(format!("RSS {rss_mb:.1}/200 MB")))
+                                .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).text_color(if rss_mb <= 200.0 { muted } else { danger_col }).child(format!("MEM {rss_mb:.1}/200 MB")))
                                 .child(div().text_xs().text_color(muted).child(format!("v{}", env!("CARGO_PKG_VERSION")))),
                         ),
                 )

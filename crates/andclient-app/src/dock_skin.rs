@@ -16,7 +16,8 @@ use gpui_kit::component::dock::{DockSkin, PanelHandle, ToggleZoom};
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, h_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -34,6 +35,7 @@ pub struct WorkbenchDockSkin {
     inner: Rc<DockSkin>,
     store: Entity<WorkbenchStore>,
     resizing_dock: Rc<Cell<Option<DockPlacement>>>,
+    tab_scrolls: Rc<RefCell<BTreeMap<u64, ScrollHandle>>>,
 }
 
 impl WorkbenchDockSkin {
@@ -42,6 +44,7 @@ impl WorkbenchDockSkin {
             inner,
             store,
             resizing_dock: Rc::new(Cell::new(None)),
+            tab_scrolls: Rc::new(RefCell::new(BTreeMap::new())),
         })
     }
 }
@@ -165,8 +168,8 @@ impl Element for InvisibleDockResizeTracker {
 }
 
 impl DockAreaRenderer for WorkbenchDockSkin {
-    fn closed_dock_extent(&self, placement: DockPlacement) -> Pixels {
-        self.inner.closed_dock_extent(placement)
+    fn closed_dock_extent(&self, _placement: DockPlacement) -> Pixels {
+        px(0.)
     }
 
     /// Outer padding keeps EVERY panel's bottom & right rounded corners 100% inside viewport bounds.
@@ -224,6 +227,10 @@ impl DockAreaRenderer for WorkbenchDockSkin {
         let half = if gapped { (gap_px * 0.5).clamp(2.0, 8.0) } else { 0.0 };
         let full = if gapped { gap_px.clamp(4.0, 14.0) } else { 0.0 };
         let placement = dock.placement();
+        // When a dock (especially Bottom) is hidden/collapsed, render NOTHING — zero pull bar or gap!
+        if !dock.is_open() {
+            return Empty.into_any_element();
+        }
         let id = match placement {
             DockPlacement::Left => "wb-resize-left",
             DockPlacement::Right => "wb-resize-right",
@@ -273,12 +280,14 @@ impl DockAreaRenderer for WorkbenchDockSkin {
     fn tab_group_renderer(&self) -> Rc<dyn TabGroupRenderer> {
         Rc::new(WorkbenchTabGroupSkin {
             store: self.store.clone(),
+            tab_scrolls: self.tab_scrolls.clone(),
         })
     }
 }
 
 struct WorkbenchTabGroupSkin {
     store: Entity<WorkbenchStore>,
+    tab_scrolls: Rc<RefCell<BTreeMap<u64, ScrollHandle>>>,
 }
 
 struct DragTabPreview {
@@ -606,20 +615,39 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
 
         let g_zoom = group_rc.clone();
         let g_drop_end = group_rc.clone();
+        let node_key = group.node().as_u64();
+        let tab_scroll = self
+            .tab_scrolls
+            .borrow_mut()
+            .entry(node_key)
+            .or_insert_with(ScrollHandle::new)
+            .clone();
+        let scroll_l = tab_scroll.clone();
+        let scroll_r = tab_scroll.clone();
+        let scroll_wheel = tab_scroll.clone();
+        let show_arrows = panels.len() >= 3;
 
         h_flex()
-            .id(("wb-tab-bar", group.node().as_u64()))
+            .id(("wb-tab-bar", node_key))
             .w_full()
             .h(px(28.))
             .bg(strip_bg)
             .items_end()
             .child(
                 h_flex()
-                    .id(("wb-tabs-scroll", group.node().as_u64()))
+                    .id(("wb-tabs-scroll", node_key))
                     .h_full()
                     .flex_1()
                     .min_w_0()
                     .overflow_x_scroll()
+                    .track_scroll(&tab_scroll)
+                    .on_scroll(move |ev: &ScrollEvent, _, _| {
+                        let d = ev.delta.pixel_delta(px(28.));
+                        let delta_x = if f32::from(d.x).abs() > 0.1 { d.x } else { d.y };
+                        let cur = scroll_wheel.offset();
+                        let next_x = (f32::from(cur.x) + f32::from(delta_x)).min(0.0);
+                        scroll_wheel.set_offset(point(px(next_x), px(0.)));
+                    })
                     .items_end()
                     .when(!volcano, |el| el.px_2().gap_1().items_center())
                     .children(tabs_row)
@@ -641,9 +669,35 @@ impl TabGroupRenderer for WorkbenchTabGroupSkin {
                 h_flex()
                     .h_full()
                     .px_1p5()
-                    .gap_1()
+                    .gap_0p5()
                     .items_center()
                     .when(volcano, |e| e.border_b_1().border_color(line_col))
+                    .when(show_arrows, |el| {
+                        el.child(
+                            Button::new(SharedString::from(format!("wb-tsl-{node_key}")))
+                                .icon(LucideIcon::ChevronLeft)
+                                .tooltip("Scroll tabs left")
+                                .ghost()
+                                .xsmall()
+                                .on_click(move |_, _, _| {
+                                    let cur = scroll_l.offset();
+                                    let next_x = (f32::from(cur.x) + 140.0).min(0.0);
+                                    scroll_l.set_offset(point(px(next_x), px(0.)));
+                                }),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("wb-tsr-{node_key}")))
+                                .icon(LucideIcon::ChevronRight)
+                                .tooltip("Scroll tabs right")
+                                .ghost()
+                                .xsmall()
+                                .on_click(move |_, _, _| {
+                                    let cur = scroll_r.offset();
+                                    let next_x = f32::from(cur.x) - 140.0;
+                                    scroll_r.set_offset(point(px(next_x), px(0.)));
+                                }),
+                        )
+                    })
                     .child(
                         Button::new(SharedString::from(format!(
                             "wb-zoom-{}",

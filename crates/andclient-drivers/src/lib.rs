@@ -209,6 +209,49 @@ impl DriverHub {
         self.execute_sql(profile, &cmd)
     }
 
+    /// Fast server-side row count estimate for million/billion-row virtualized scrollbars.
+    pub fn estimate_row_count(&self, profile: &ConnProfile, schema: &str, table: &str) -> Option<u64> {
+        match profile.engine {
+            EngineKind::Sqlite => {
+                let conn = rusqlite::Connection::open(&profile.file_path).ok()?;
+                let tbl = profile.engine.quote_ident(table);
+                let sql = format!("SELECT COUNT(*) FROM {tbl}");
+                conn.query_row(&sql, [], |r| r.get::<_, i64>(0)).ok().map(|v| v.max(0) as u64)
+            }
+            EngineKind::Mysql => {
+                let sch = if schema.is_empty() { &profile.database } else { schema };
+                let sql = format!(
+                    "SELECT TABLE_ROWS FROM information_schema.TABLES WHERE TABLE_SCHEMA = '{}' AND TABLE_NAME = '{}'",
+                    sch.replace('\'', "''"),
+                    table.replace('\'', "''")
+                );
+                self.execute_sql(profile, &sql)
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row.first()).and_then(|c| match c {
+                        CellValue::Int(n) => Some((*n).max(0) as u64),
+                        CellValue::Text(s) => s.parse::<u64>().ok(),
+                        _ => None,
+                    }))
+            }
+            EngineKind::Postgres => {
+                let sch = if schema.is_empty() { "public" } else { schema };
+                let sql = format!(
+                    "SELECT GREATEST(c.reltuples::bigint, 0) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = '{}' AND c.relname = '{}'",
+                    sch.replace('\'', "''"),
+                    table.replace('\'', "''")
+                );
+                self.execute_sql(profile, &sql)
+                    .ok()
+                    .and_then(|r| r.rows.first().and_then(|row| row.first()).and_then(|c| match c {
+                        CellValue::Int(n) => Some((*n).max(0) as u64),
+                        CellValue::Text(s) => s.parse::<u64>().ok(),
+                        _ => None,
+                    }))
+            }
+            _ => None,
+        }
+    }
+
     /// Executes a batch of DML statements atomically (SQLite transaction) or sequentially on remote engines.
     pub fn execute_batch_dml(&self, profile: &ConnProfile, statements: &[String]) -> Result<usize, CoreError> {
         if statements.is_empty() {
@@ -634,11 +677,11 @@ fn sqlite_query(path: &str, sql: &str) -> Result<QueryResult, CoreError> {
         });
     }
     let columns: Vec<ColumnInfo> = stmt
-        .column_names()
-        .into_iter()
-        .map(|name| ColumnInfo {
-            name: name.to_string(),
-            data_type: "VALUE".to_string(),
+        .columns()
+        .iter()
+        .map(|col| ColumnInfo {
+            name: col.name().to_string(),
+            data_type: col.decl_type().unwrap_or("").to_string(),
             nullable: true,
             primary_key: false,
         })
@@ -648,21 +691,38 @@ fn sqlite_query(path: &str, sql: &str) -> Result<QueryResult, CoreError> {
     while let Some(row) = mapped.next().map_err(|e| CoreError::Query(e.to_string()))? {
         let mut vals = Vec::with_capacity(col_count);
         for i in 0..col_count {
+            let dtype = columns[i].data_type.to_ascii_lowercase();
             let v = match row.get_ref(i).map_err(|e| CoreError::Query(e.to_string()))? {
                 rusqlite::types::ValueRef::Null => CellValue::Null,
                 rusqlite::types::ValueRef::Integer(n) => CellValue::Int(n),
                 rusqlite::types::ValueRef::Real(f) => CellValue::Float(f),
                 rusqlite::types::ValueRef::Text(b) => {
                     let s = String::from_utf8_lossy(b).into_owned();
-                    if (s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')) {
+                    if (dtype.contains("geom") || dtype.contains("point") || dtype.contains("poly") || dtype.contains("geo"))
+                        && andclient_core::is_wkt_geometry(&s)
+                    {
+                        CellValue::Geometry { wkt: s.clone(), srid: Some(4326), summary: s, geojson: None, bbox: None }
+                    } else if andclient_core::is_wkt_geometry(&s) {
+                        CellValue::Geometry { wkt: s.clone(), srid: None, summary: s, geojson: None, bbox: None }
+                    } else if (s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')) {
                         serde_json::from_str::<Value>(&s)
                             .map(CellValue::Json)
                             .unwrap_or(CellValue::Text(s))
+                    } else if dtype.contains("date") || dtype.contains("time") {
+                        CellValue::Temporal(s)
+                    } else if dtype == "uuid" {
+                        CellValue::Uuid(s)
                     } else {
                         CellValue::Text(s)
                     }
                 }
-                rusqlite::types::ValueRef::Blob(b) => CellValue::Bytes(b.to_vec()),
+                rusqlite::types::ValueRef::Blob(b) => {
+                    if let Some(g) = andclient_core::parse_wkb_geometry(b) {
+                        CellValue::Geometry { wkt: g.wkt, srid: g.srid, summary: g.summary, geojson: Some(g.geojson), bbox: g.bbox }
+                    } else {
+                        CellValue::Bytes(b.to_vec())
+                    }
+                }
             };
             vals.push(v);
         }
@@ -739,6 +799,16 @@ async fn pg_list_tables(profile: &ConnProfile) -> Result<Vec<TableInfo>, CoreErr
 async fn pg_query(profile: &ConnProfile, sql: &str) -> Result<QueryResult, CoreError> {
     let start = Instant::now();
     let client = pg_connect(profile).await?;
+    let prep_types: Vec<String> = if !sql.trim().contains(';') || sql.trim_end().trim_end_matches(';').find(';').is_none() {
+        client
+            .prepare(sql.trim().trim_end_matches(';'))
+            .await
+            .ok()
+            .map(|st| st.columns().iter().map(|c| c.type_().name().to_string()).collect())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     let pg_rows = client.simple_query(sql).await.map_err(|e| CoreError::Query(e.to_string()))?;
     let mut columns = Vec::new();
     let mut rows = Vec::new();
@@ -750,18 +820,54 @@ async fn pg_query(profile: &ConnProfile, sql: &str) -> Result<QueryResult, CoreE
                     columns = row
                         .columns()
                         .iter()
-                        .map(|c| ColumnInfo {
+                        .enumerate()
+                        .map(|(ix, c)| ColumnInfo {
                             name: c.name().to_string(),
-                            data_type: "text".to_string(),
+                            data_type: prep_types.get(ix).cloned().unwrap_or_default(),
                             nullable: true,
                             primary_key: false,
                         })
                         .collect();
                 }
                 let vals = (0..row.len())
-                    .map(|i| row.get(i).map(|s| CellValue::Text(s.to_string())).unwrap_or(CellValue::Null))
+                    .map(|i| {
+                        let Some(raw) = row.get(i) else { return CellValue::Null };
+                        let dt = columns.get(i).map(|c| c.data_type.to_ascii_lowercase()).unwrap_or_default();
+                        match dt.as_str() {
+                            "bool" | "boolean" => CellValue::Bool(raw == "t" || raw == "true" || raw == "1"),
+                            "int2" | "int4" | "int8" | "oid" | "serial" | "bigserial" => raw.parse::<i64>().map(CellValue::Int).unwrap_or_else(|_| CellValue::Text(raw.to_string())),
+                            "float4" | "float8" => raw.parse::<f64>().map(CellValue::Float).unwrap_or_else(|_| CellValue::Text(raw.to_string())),
+                            "numeric" | "decimal" | "money" => CellValue::Decimal(raw.to_string()),
+                            "uuid" => CellValue::Uuid(raw.to_string()),
+                            "inet" | "cidr" | "macaddr" | "macaddr8" => CellValue::Network(raw.to_string()),
+                            "date" | "time" | "timetz" | "timestamp" | "timestamptz" | "interval" => CellValue::Temporal(raw.to_string()),
+                            "json" | "jsonb" => serde_json::from_str::<Value>(raw).map(CellValue::Json).unwrap_or_else(|_| CellValue::Text(raw.to_string())),
+                            "geometry" | "geography" => {
+                                if let Some(g) = andclient_core::parse_ewkb_hex(raw) {
+                                    CellValue::Geometry { wkt: g.wkt, srid: g.srid, summary: g.summary, geojson: Some(g.geojson), bbox: g.bbox }
+                                } else {
+                                    CellValue::Geometry { wkt: raw.to_string(), srid: None, summary: raw.to_string(), geojson: None, bbox: None }
+                                }
+                            }
+                            "point" | "polygon" | "path" | "box" | "circle" | "line" | "lseg" => {
+                                CellValue::Geometry { wkt: raw.to_string(), srid: None, summary: raw.to_string(), geojson: None, bbox: None }
+                            }
+                            _ => {
+                                if andclient_core::is_wkt_geometry(raw) {
+                                    CellValue::Geometry { wkt: raw.to_string(), srid: None, summary: raw.to_string(), geojson: None, bbox: None }
+                                } else if let Some(g) = andclient_core::parse_ewkb_hex(raw) {
+                                    CellValue::Geometry { wkt: g.wkt, srid: g.srid, summary: g.summary, geojson: Some(g.geojson), bbox: g.bbox }
+                                } else {
+                                    CellValue::Text(raw.to_string())
+                                }
+                            }
+                        }
+                    })
                     .collect();
                 rows.push(vals);
+                if rows.len() >= 10_000 {
+                    break;
+                }
             }
             tokio_postgres::SimpleQueryMessage::CommandComplete(n) => {
                 affected = Some(n);
@@ -821,15 +927,17 @@ async fn mysql_query(profile: &ConnProfile, sql: &str) -> Result<QueryResult, Co
     let mut conn = mysql_conn(profile).await?;
     let result: Vec<mysql_async::Row> = conn.query(sql).await.map_err(|e| CoreError::Query(e.to_string()))?;
     let mut columns = Vec::new();
+    let mut col_types = Vec::new();
     let mut rows = Vec::new();
     for row in result {
         if columns.is_empty() {
+            col_types = row.columns_ref().iter().map(|c| c.column_type()).collect();
             columns = row
                 .columns_ref()
                 .iter()
                 .map(|c| ColumnInfo {
                     name: c.name_str().to_string(),
-                    data_type: format!("{:?}", c.column_type()),
+                    data_type: format!("{:?}", c.column_type()).trim_start_matches("MYSQL_TYPE_").to_ascii_lowercase(),
                     nullable: true,
                     primary_key: false,
                 })
@@ -837,18 +945,80 @@ async fn mysql_query(profile: &ConnProfile, sql: &str) -> Result<QueryResult, Co
         }
         let mut vals = Vec::with_capacity(row.len());
         for i in 0..row.len() {
+            let ct = col_types.get(i).copied();
             let cell = match row.as_ref(i) {
                 Some(mysql_async::Value::NULL) | None => CellValue::Null,
                 Some(mysql_async::Value::Int(n)) => CellValue::Int(*n),
                 Some(mysql_async::Value::UInt(u)) => CellValue::Int(*u as i64),
                 Some(mysql_async::Value::Float(f)) => CellValue::Float(*f as f64),
                 Some(mysql_async::Value::Double(f)) => CellValue::Float(*f),
-                Some(mysql_async::Value::Bytes(b)) => CellValue::Text(String::from_utf8_lossy(b).into_owned()),
-                Some(other) => CellValue::Text(format!("{other:?}")),
+                Some(mysql_async::Value::Date(y, m, d, h, mi, s, us)) => {
+                    if *h == 0 && *mi == 0 && *s == 0 && *us == 0 && matches!(ct, Some(mysql_async::consts::ColumnType::MYSQL_TYPE_DATE)) {
+                        CellValue::Temporal(format!("{y:04}-{m:02}-{d:02}"))
+                    } else if *us > 0 {
+                        CellValue::Temporal(format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}.{us:06}"))
+                    } else {
+                        CellValue::Temporal(format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{s:02}"))
+                    }
+                }
+                Some(mysql_async::Value::Time(neg, d, h, mi, s, us)) => {
+                    let sign = if *neg { "-" } else { "" };
+                    let tot_h = (*d as u64) * 24 + (*h as u64);
+                    if *us > 0 {
+                        CellValue::Temporal(format!("{sign}{tot_h:02}:{mi:02}:{s:02}.{us:06}"))
+                    } else {
+                        CellValue::Temporal(format!("{sign}{tot_h:02}:{mi:02}:{s:02}"))
+                    }
+                }
+                Some(mysql_async::Value::Bytes(b)) => {
+                    let is_geom = matches!(ct, Some(mysql_async::consts::ColumnType::MYSQL_TYPE_GEOMETRY));
+                    let is_json = matches!(ct, Some(mysql_async::consts::ColumnType::MYSQL_TYPE_JSON));
+                    let is_dec = matches!(ct, Some(mysql_async::consts::ColumnType::MYSQL_TYPE_NEWDECIMAL | mysql_async::consts::ColumnType::MYSQL_TYPE_DECIMAL));
+                    let is_bit = matches!(ct, Some(mysql_async::consts::ColumnType::MYSQL_TYPE_BIT));
+                    let is_blob = matches!(ct, Some(mysql_async::consts::ColumnType::MYSQL_TYPE_BLOB | mysql_async::consts::ColumnType::MYSQL_TYPE_TINY_BLOB | mysql_async::consts::ColumnType::MYSQL_TYPE_MEDIUM_BLOB | mysql_async::consts::ColumnType::MYSQL_TYPE_LONG_BLOB));
+                    if is_geom {
+                        if let Some(g) = andclient_core::parse_wkb_geometry(b) {
+                            CellValue::Geometry { wkt: g.wkt, srid: g.srid, summary: g.summary, geojson: Some(g.geojson), bbox: g.bbox }
+                        } else {
+                            CellValue::Bytes(b.to_vec())
+                        }
+                    } else if is_json {
+                        serde_json::from_slice::<Value>(b)
+                            .map(CellValue::Json)
+                            .unwrap_or_else(|_| CellValue::Text(String::from_utf8_lossy(b).into_owned()))
+                    } else if is_dec {
+                        CellValue::Decimal(String::from_utf8_lossy(b).into_owned())
+                    } else if is_bit {
+                        let bits = b.iter().fold(0u64, |acc, x| (acc << 8) | (*x as u64));
+                        if b.len() == 1 && bits <= 1 { CellValue::Bool(bits == 1) } else { CellValue::Text(format!("0b{bits:b}")) }
+                    } else if is_blob {
+                        if let Some(g) = andclient_core::parse_wkb_geometry(b) {
+                            CellValue::Geometry { wkt: g.wkt, srid: g.srid, summary: g.summary, geojson: Some(g.geojson), bbox: g.bbox }
+                        } else if let Ok(s) = std::str::from_utf8(b) {
+                            if (s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')) {
+                                serde_json::from_str::<Value>(s).map(CellValue::Json).unwrap_or_else(|_| CellValue::Text(s.to_string()))
+                            } else {
+                                CellValue::Text(s.to_string())
+                            }
+                        } else {
+                            CellValue::Bytes(b.to_vec())
+                        }
+                    } else {
+                        let s = String::from_utf8_lossy(b).into_owned();
+                        if andclient_core::is_wkt_geometry(&s) {
+                            CellValue::Geometry { wkt: s.clone(), srid: None, summary: s, geojson: None, bbox: None }
+                        } else {
+                            CellValue::Text(s)
+                        }
+                    }
+                }
             };
             vals.push(cell);
         }
         rows.push(vals);
+        if rows.len() >= 10_000 {
+            break;
+        }
     }
     Ok(QueryResult {
         columns,
