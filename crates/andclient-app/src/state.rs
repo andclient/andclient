@@ -135,35 +135,100 @@ pub fn sync_theme_tokens(cx: &mut App) {
     Theme::sync_base(cx);
 }
 
-/// Applies the rounded Midnight / Cobalt / Emerald / Amber workbench palette to all ThemeColor + ThemeTokens.
-pub fn apply_cobalt_volcano_theme(dark: bool, radius_px: f32, cx: &mut App) {
+/// Applies the rounded Midnight / Cobalt / High Contrast / Light workbench palette to ThemeColor + ThemeTokens.
+/// Title Bar and Status Bar are intentionally borderless so the 4 outer panel cards float cleanly.
+pub fn apply_workbench_theme(dark: bool, high_contrast: bool, radius_px: f32, cx: &mut App) {
     {
         let theme = Theme::global_mut(cx);
         theme.radius = px(radius_px);
         theme.radius_lg = px((radius_px * 1.25).max(radius_px));
         let c = &mut theme.colors;
-        if dark {
-            c.background = rgba(0x11131bff).into(); // outer panel canvas
-            c.title_bar = rgba(0x0c0e16ff).into();
-            c.title_bar_border = rgba(0x2d3242ff).into();
-            c.status_bar = rgba(0x0c0e16ff).into();
-            c.status_bar_border = rgba(0x2d3242ff).into();
-            c.sidebar = rgba(0x191b23ff).into();
-            c.sidebar_border = rgba(0x2d3242ff).into();
-            c.sidebar_accent = rgba(0x282a32ff).into();
-            c.sidebar_foreground = rgba(0xe1e2edff).into();
+        let transparent: Hsla = rgba(0x00000000).into();
+        if high_contrast && dark {
+            c.background = rgba(0x000000ff).into();
+            c.title_bar = rgba(0x000000ff).into();
+            c.title_bar_border = transparent;
+            c.status_bar = rgba(0x000000ff).into();
+            c.status_bar_border = transparent;
+            c.sidebar = rgba(0x000000ff).into();
+            c.sidebar_border = rgba(0x6fc3dfff).into();
+            c.sidebar_accent = rgba(0x04395eff).into();
+            c.sidebar_foreground = rgba(0xffffffff).into();
             c.sidebar_primary = rgba(0x2563ebff).into();
             c.sidebar_primary_foreground = rgba(0xffffffff).into();
-            c.secondary = rgba(0x191b23ff).into();
-            c.secondary_hover = rgba(0x252834ff).into();
-            c.secondary_active = rgba(0x2f3342ff).into();
-            c.secondary_foreground = rgba(0xe1e2edff).into();
-            c.popover = rgba(0x1d1f27ff).into();
-            c.popover_foreground = rgba(0xe1e2edff).into();
-            c.border = rgba(0x363b4dff).into();
+            c.secondary = rgba(0x000000ff).into();
+            c.secondary_hover = rgba(0x111827ff).into();
+            c.secondary_active = rgba(0x04395eff).into();
+            c.secondary_foreground = rgba(0xffffffff).into();
+            c.popover = rgba(0x05070aff).into();
+            c.popover_foreground = rgba(0xffffffff).into();
+            c.border = rgba(0x6fc3dfff).into();
+            c.input = rgba(0x6fc3dfff).into();
+            c.foreground = rgba(0xffffffff).into();
+            c.muted = rgba(0x0a1018ff).into();
+            c.muted_foreground = rgba(0xd1d5dbff).into();
+            c.primary = rgba(0x2563ebff).into();
+            c.primary_hover = rgba(0x3b82f6ff).into();
+            c.primary_active = rgba(0x1d4ed8ff).into();
+            c.primary_foreground = rgba(0xffffffff).into();
+            c.button = rgba(0x0c1118ff).into();
+            c.button_hover = rgba(0x142438ff).into();
+            c.button_active = rgba(0x04395eff).into();
+            c.button_foreground = rgba(0xffffffff).into();
+            c.button_primary = rgba(0x2563ebff).into();
+            c.button_primary_hover = rgba(0x3b82f6ff).into();
+            c.button_primary_active = rgba(0x1d4ed8ff).into();
+            c.button_primary_foreground = rgba(0xffffffff).into();
+            c.button_secondary = rgba(0x0c1118ff).into();
+            c.button_secondary_hover = rgba(0x142438ff).into();
+            c.button_secondary_active = rgba(0x04395eff).into();
+            c.button_secondary_foreground = rgba(0xffffffff).into();
+            c.accent = rgba(0x04395eff).into();
+            c.accent_foreground = rgba(0xffffffff).into();
+            c.ring = rgba(0xf59e0bff).into(); // crisp amber focus ring matching high-contrast active box
+            c.selection = rgba(0x2563eb88).into();
+            c.list_active = rgba(0x04395eff).into();
+            c.list_active_border = rgba(0xf59e0bff).into();
+            c.list_hover = rgba(0x0f172aff).into();
+            c.tab_bar = rgba(0x000000ff).into();
+            c.tab = rgba(0x000000ff).into();
+            c.tab_foreground = rgba(0xd1d5dbff).into();
+            c.tab_active = rgba(0x000000ff).into();
+            c.tab_active_foreground = rgba(0xffffffff).into();
+            c.table = rgba(0x000000ff).into();
+            c.table_even = rgba(0x080c12ff).into();
+            c.table_head = rgba(0x000000ff).into();
+            c.table_head_foreground = rgba(0xffffffff).into();
+            c.table_hover = rgba(0x04395eff).into();
+            c.table_active = rgba(0x04395eff).into();
+            c.table_active_border = rgba(0xf59e0bff).into();
+            c.table_row_border = rgba(0x2b3e50ff).into();
+            c.success = rgba(0x4ade80ff).into();
+            c.warning = rgba(0xfbbf24ff).into();
+            c.danger = rgba(0xf87171ff).into();
+            c.info = rgba(0x6fc3dfff).into();
+        } else if dark {
+            c.background = rgba(0x0c0e16ff).into(); // outer panel canvas
+            c.title_bar = rgba(0x0c0e16ff).into();
+            c.title_bar_border = transparent;
+            c.status_bar = rgba(0x0c0e16ff).into();
+            c.status_bar_border = transparent;
+            c.sidebar = rgba(0x151822ff).into();
+            c.sidebar_border = rgba(0x333a4dff).into();
+            c.sidebar_accent = rgba(0x252a38ff).into();
+            c.sidebar_foreground = rgba(0xe8eaf3ff).into();
+            c.sidebar_primary = rgba(0x2563ebff).into();
+            c.sidebar_primary_foreground = rgba(0xffffffff).into();
+            c.secondary = rgba(0x151822ff).into();
+            c.secondary_hover = rgba(0x222633ff).into();
+            c.secondary_active = rgba(0x2c3242ff).into();
+            c.secondary_foreground = rgba(0xe8eaf3ff).into();
+            c.popover = rgba(0x1b1f2cff).into();
+            c.popover_foreground = rgba(0xe8eaf3ff).into();
+            c.border = rgba(0x333a4dff).into();
             c.input = rgba(0x3f465cff).into();
             c.foreground = rgba(0xe8eaf3ff).into();
-            c.muted = rgba(0x282a32ff).into();
+            c.muted = rgba(0x252a38ff).into();
             c.muted_foreground = rgba(0x9ca3b8ff).into();
             c.primary = rgba(0x2563ebff).into();
             c.primary_hover = rgba(0x3b82f6ff).into();
@@ -183,38 +248,38 @@ pub fn apply_cobalt_volcano_theme(dark: bool, radius_px: f32, cx: &mut App) {
             c.button_secondary_foreground = rgba(0xe8eaf3ff).into();
             c.accent = rgba(0x2a3b6bff).into();
             c.accent_foreground = rgba(0xf1f5ffff).into();
-            c.ring = rgba(0x60a5faff).into(); // crisp focus ring
+            c.ring = rgba(0x60a5faff).into(); // crisp cobalt focus ring
             c.selection = rgba(0x2563eb66).into();
             c.list_active = rgba(0x2563eb33).into();
             c.list_active_border = rgba(0x60a5faff).into();
-            c.list_hover = rgba(0x282a32ff).into();
-            c.tab_bar = rgba(0x0c0e16ff).into();
-            c.tab = rgba(0x0c0e16ff).into();
+            c.list_hover = rgba(0x252a38ff).into();
+            c.tab_bar = rgba(0x10131cff).into();
+            c.tab = rgba(0x10131cff).into();
             c.tab_foreground = rgba(0x9ca3b8ff).into();
-            c.tab_active = rgba(0x191b23ff).into();
+            c.tab_active = rgba(0x191d29ff).into();
             c.tab_active_foreground = rgba(0xf1f5ffff).into();
-            c.table = rgba(0x191b23ff).into();
-            c.table_even = rgba(0x1d1f2799).into();
-            c.table_head = rgba(0x10131dff).into();
+            c.table = rgba(0x151822ff).into();
+            c.table_even = rgba(0x1b1f2c88).into();
+            c.table_head = rgba(0x10131cff).into();
             c.table_head_foreground = rgba(0xcfd4e3ff).into();
-            c.table_hover = rgba(0x282c3aff).into();
+            c.table_hover = rgba(0x252a38ff).into();
             c.table_active = rgba(0x2563eb55).into();
             c.table_active_border = rgba(0x60a5faff).into();
-            c.table_row_border = rgba(0x2a2f40ff).into();
+            c.table_row_border = rgba(0x252a38ff).into();
             c.success = rgba(0x4ade80ff).into();
             c.warning = rgba(0xfbbf24ff).into();
             c.danger = rgba(0xf87171ff).into();
             c.info = rgba(0x60a5faff).into();
         } else {
             c.background = rgba(0xeef2f8ff).into();
-            c.title_bar = rgba(0xe2e8f0ff).into();
-            c.title_bar_border = rgba(0xcbd5e1ff).into();
-            c.status_bar = rgba(0xe2e8f0ff).into();
-            c.status_bar_border = rgba(0xcbd5e1ff).into();
+            c.title_bar = rgba(0xeef2f8ff).into();
+            c.title_bar_border = transparent;
+            c.status_bar = rgba(0xeef2f8ff).into();
+            c.status_bar_border = transparent;
             c.sidebar = rgba(0xffffffff).into();
             c.sidebar_border = rgba(0xcbd5e1ff).into();
-            c.secondary = rgba(0xf8fafcff).into();
-            c.secondary_hover = rgba(0xeef2f6ff).into();
+            c.secondary = rgba(0xffffffff).into();
+            c.secondary_hover = rgba(0xf1f5f9ff).into();
             c.secondary_active = rgba(0xe2e8f0ff).into();
             c.secondary_foreground = rgba(0x0f172aff).into();
             c.popover = rgba(0xffffffff).into();
@@ -238,12 +303,12 @@ pub fn apply_cobalt_volcano_theme(dark: bool, radius_px: f32, cx: &mut App) {
             c.selection = rgba(0x2563eb33).into();
             c.list_active = rgba(0x2563eb1e).into();
             c.list_active_border = rgba(0x2563ebff).into();
-            c.tab_bar = rgba(0xe2e8f0ff).into();
+            c.tab_bar = rgba(0xf1f5f9ff).into();
             c.tab_active = rgba(0xffffffff).into();
             c.tab_active_foreground = rgba(0x0f172aff).into();
             c.table = rgba(0xffffffff).into();
-            c.table_even = rgba(0xf1f5f9aa).into();
-            c.table_head = rgba(0xe2e8f0ff).into();
+            c.table_even = rgba(0xf8fafcff).into();
+            c.table_head = rgba(0xf1f5f9ff).into();
             c.table_active = rgba(0x2563eb33).into();
             c.table_active_border = rgba(0x2563ebff).into();
             c.success = rgba(0x16a34aff).into();
@@ -267,6 +332,7 @@ pub struct WorkbenchStore {
     pub expanded_nodes: BTreeSet<String>,
     pub selected_tree_key: Option<String>,
     pub drivers_expanded: bool,
+    pub left_panel_width: f32,
     pub focused_pane: String, // "left" | "center" | "bottom" | "right"
     pub logs: Vec<String>,
     pub problems: Vec<String>,
@@ -349,6 +415,7 @@ impl WorkbenchStore {
             sessions,
             expanded_nodes,
             drivers_expanded: true,
+            left_panel_width: 292.0,
             focused_pane: "center".to_string(),
             logs,
             problems: Vec::new(),
@@ -634,6 +701,7 @@ mod tests {
             expanded_nodes: BTreeSet::new(),
             selected_tree_key: None,
             drivers_expanded: true,
+            left_panel_width: 292.0,
             focused_pane: "center".into(),
             logs: Vec::new(),
             problems: Vec::new(),

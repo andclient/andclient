@@ -93,53 +93,51 @@ impl PrimarySideBarPanel {
     }
 
     fn render_explorer(&self, cx: &mut Context<Self>) -> AnyElement {
-        let (connections, counts, installed, total_sess) = {
+        let (connections, counts, installed, total_sess, wide, density) = {
             let st = self.store.read(cx);
-            (st.connections.clone(), st.registry.counts(), st.registry.packages.clone(), st.total_active_sessions())
+            (st.connections.clone(), st.registry.counts(), st.registry.packages.clone(), st.total_active_sessions(), st.left_panel_width >= 320.0, st.prefs.density)
         };
+        let ctrl_sz = control_size(density);
         let border = cx.theme().border;
         let muted = cx.theme().muted_foreground;
         let fg = cx.theme().foreground;
         let hover_bg = cx.theme().list_active;
 
+        // Responsive alignment: centered up to 320px width, left-aligned capped at 260px once wider.
+        let action_btn = |id: &'static str, icon: LucideIcon, label: &'static str, primary: bool, handler: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>| {
+            let btn = Button::new(id)
+                .w_full()
+                .icon(icon)
+                .label(label)
+                .with_size(ctrl_sz);
+            let btn = if primary { btn.primary() } else { btn };
+            div().w_full().max_w(px(260.)).child(btn.on_click(handler))
+        };
+
         v_flex()
             .flex_1()
             .id("sb-explorer-scroll")
             .overflow_y_scroll()
-            .p_2()
-            .gap_3()
+            .p_3()
+            .gap_3p5()
             .child(
                 v_flex()
-                    .gap_1()
-                    .child(div().px_1().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("WORKSPACE"))
+                    .w_full()
+                    .gap_2()
+                    .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("WORKSPACE"))
                     .child(
-                        h_flex().id("sb-exp-term").px_2().py_1().gap_2().rounded_md().items_center().cursor_pointer()
-                            .hover(|s| s.bg(hover_bg))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTerminal)))
-                            .child(Icon::new(LucideIcon::SquareTerminal).xsmall().text_color(Hsla::from(rgba(0xfbbf24ff))))
-                            .child(div().text_xs().text_color(fg).child("Open Terminal")),
+                        v_flex()
+                            .w_full()
+                            .gap_2()
+                            .when(wide, |el| el.items_start())
+                            .when(!wide, |el| el.items_center())
+                            .child(action_btn("sb-exp-term", LucideIcon::SquareTerminal, "Open Terminal", false, Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTerminal)))))
+                            .child(action_btn("sb-exp-sql", LucideIcon::CodeXml, "New SQL Console", true, Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSqlConsole)))))
+                            .child(action_btn("sb-exp-conn", LucideIcon::Plus, "New Connection", false, Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenNewConnection { initial_driver_id: None })))))
+                            .child(action_btn("sb-exp-ext", LucideIcon::Blocks, "Browse Extensions", false, Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".into()))))))
+                            .child(action_btn("sb-exp-cust", LucideIcon::SlidersHorizontal, "Customize Layout", false, Box::new(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenCustomizeLayout))))),
                     )
-                    .child(
-                        h_flex().id("sb-exp-sql").px_2().py_1().gap_2().rounded_md().items_center().cursor_pointer()
-                            .hover(|s| s.bg(hover_bg))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSqlConsole)))
-                            .child(Icon::new(LucideIcon::CodeXml).xsmall().text_color(Hsla::from(rgba(0x60a5faff))))
-                            .child(div().text_xs().text_color(fg).child("New SQL Console")),
-                    )
-                    .child(
-                        h_flex().id("sb-exp-cust").px_2().py_1().gap_2().rounded_md().items_center().cursor_pointer()
-                            .hover(|s| s.bg(hover_bg))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenCustomizeLayout)))
-                            .child(Icon::new(LucideIcon::SlidersHorizontal).xsmall().text_color(Hsla::from(rgba(0xc084fcff))))
-                            .child(div().text_xs().text_color(fg).child("Customize Layout & Look")),
-                    )
-                    .child(
-                        h_flex().id("sb-exp-ext").px_2().py_1().gap_2().rounded_md().items_center().cursor_pointer()
-                            .hover(|s| s.bg(hover_bg))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".into()))))
-                            .child(Icon::new(LucideIcon::Blocks).xsmall().text_color(Hsla::from(rgba(0x34d399ff))))
-                            .child(div().text_xs().text_color(fg).child(format!("Extensions ({} ext · {} drv · {} thm)", counts.0, counts.1, counts.2))),
-                    ),
+                    .child(div().text_xs().text_color(muted).child(format!("Active: {} ext · {} drv · {} thm", counts.0, counts.1, counts.2))),
             )
             .child(div().h(px(1.)).bg(border))
             .child(
@@ -1119,11 +1117,19 @@ impl Panel for PrimarySideBarPanel {
 
 impl Render for PrimarySideBarPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (focused, radius, ring_px, gap_px, gapped) = {
+        let (focused, radius, ring_px, gap_px, gapped, show_act) = {
             let st = self.store.read(cx);
-            (st.focused_pane == "left", st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode)
+            (
+                st.focused_pane == "left",
+                st.prefs.radius_px,
+                st.prefs.focus_ring_px,
+                st.prefs.dock_gap_px,
+                st.prefs.gapped_mode,
+                st.prefs.show_activity_bar,
+            )
         };
         let (hdr_icon, hdr_label) = self.header_title(cx);
+        let border_w = px(if focused && ring_px > 0.0 { ring_px } else { 1.0 });
         let border = if focused && ring_px > 0.0 { cx.theme().ring } else { cx.theme().border };
         let content = match self.active_container.as_str() {
             "explorer" => self.render_explorer(cx),
@@ -1133,7 +1139,7 @@ impl Render for PrimarySideBarPanel {
         };
         div()
             .size_full()
-            .when(gapped, |el| el.py(px(gap_px * 0.5)).pr(px(gap_px * 0.5)))
+            .when(gapped, |el| el.py(px(gap_px * 0.5)).pr(px(gap_px * 0.5)).when(!show_act, |e| e.pl(px(gap_px * 0.5))))
             .bg(cx.theme().background)
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
                 this.store.update(cx, |st, _| st.focused_pane = "left".to_string());
@@ -1143,9 +1149,20 @@ impl Render for PrimarySideBarPanel {
                 v_flex()
                     .size_full()
                     .bg(cx.theme().sidebar)
-                    .when(gapped, |el| el.rounded_r(px(radius)))
-                    .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
-                    .border_color(border)
+                    // When Activity Bar is visible, fuse seamlessly on the left edge (single shared divider)
+                    // so Activity Bar + Side Bar form one unified rounded panel.
+                    .when(show_act, |el| {
+                        el.when(gapped, |e| e.rounded_r(px(radius)))
+                            .border_t(border_w)
+                            .border_r(border_w)
+                            .border_b(border_w)
+                            .border_color(border)
+                    })
+                    .when(!show_act, |el| {
+                        el.when(gapped, |e| e.rounded(px(radius)))
+                            .border(border_w)
+                            .border_color(border)
+                    })
                     .overflow_hidden()
                     .child(
                         h_flex()

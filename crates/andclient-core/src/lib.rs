@@ -483,6 +483,8 @@ impl KeymapPreset {
 pub struct UiPreferences {
     pub onboarding_done: bool,
     pub dark_mode: bool,
+    #[serde(default)]
+    pub high_contrast: bool,
     pub theme_name: String,
     #[serde(default)]
     pub active_theme_id: Option<String>,
@@ -528,6 +530,7 @@ impl Default for UiPreferences {
         Self {
             onboarding_done: false,
             dark_mode: true,
+            high_contrast: false,
             theme_name: "Volcano Cobalt".to_string(),
             active_theme_id: None,
             density: DensityPreset::Normal,

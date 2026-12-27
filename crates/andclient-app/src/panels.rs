@@ -125,195 +125,152 @@ impl Render for WelcomePanel {
             .rounded(px(radius))
             .border(px(if focused && ring_px > 0.0 { ring_px } else { 1.0 }))
             .border_color(border)
-            .p_8()
-            .gap_6()
+            .p_10()
+            .items_center()
             .child(
                 v_flex()
-                    .gap_2()
+                    .w_full()
+                    .max_w(px(920.))
+                    .gap_8()
                     .child(
-                        h_flex()
-                            .gap_2p5()
-                            .items_center()
-                            .child(Icon::new(LucideIcon::Layers).large().text_color(accent))
-                            .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(fg).child("andclient")),
+                        v_flex()
+                            .gap_1p5()
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(div().size(px(38.)).rounded_lg().bg(accent).flex().items_center().justify_center().child(Icon::new(LucideIcon::Layers).large().text_color(Hsla::from(rgba(0xffffffff)))))
+                                    .child(div().text_2xl().font_weight(FontWeight::BOLD).text_color(fg).child("andclient")),
+                            )
+                            .child(div().text_sm().text_color(muted).child("Native extensible workbench — fast, modular, under 200 MB RAM.")),
                     )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(muted)
-                            .child("Extensible native workbench shell. Install only the extensions, drivers, and themes you need — every icon, menu, setting, and panel adapts automatically."),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .gap_2()
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Start"))
+                    // Centered two-column workspace hub (Start actions + Guides / Packages)
                     .child(
                         h_flex()
-                            .gap_2p5()
+                            .w_full()
+                            .gap_10()
+                            .items_start()
                             .flex_wrap()
                             .child(
-                                Button::new("wl-new-conn")
-                                    .icon(LucideIcon::Plus)
-                                    .label("New Connection")
-                                    .with_size(ctrl_sz)
-                                    .primary()
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenNewConnection { initial_driver_id: None }))),
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(260.))
+                                    .gap_3()
+                                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Start"))
+                                    .child(
+                                        v_flex()
+                                            .gap_2()
+                                            .max_w(px(280.))
+                                            .child(Button::new("wl-new-conn").w_full().icon(LucideIcon::Plus).label("New Connection...").with_size(ctrl_sz).primary().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenNewConnection { initial_driver_id: None }))))
+                                            .child(Button::new("wl-sample").w_full().icon(LucideIcon::Database).label("Create Sample SQLite DB").with_size(ctrl_sz).on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::CreateSampleSqlite))))
+                                            .child(Button::new("wl-sql").w_full().icon(LucideIcon::CodeXml).label("Open SQL Console").with_size(ctrl_sz).on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSqlConsole))))
+                                            .child(Button::new("wl-term").w_full().icon(LucideIcon::SquareTerminal).label("Open Terminal").with_size(ctrl_sz).on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTerminal))))
+                                            .child(Button::new("wl-ext").w_full().icon(LucideIcon::Blocks).label("Browse Extensions & Drivers").with_size(ctrl_sz).on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".to_string())))))
+                                            .child(Button::new("wl-settings").w_full().icon(LucideIcon::Settings).label("Settings & Appearance").with_size(ctrl_sz).ghost().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSettings { section: None })))),
+                                    ),
                             )
                             .child(
-                                Button::new("wl-sample")
-                                    .icon(LucideIcon::Database)
-                                    .label("Create Sample SQLite DB")
-                                    .with_size(ctrl_sz)
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::CreateSampleSqlite))),
-                            )
-                            .child(
-                                Button::new("wl-sql")
-                                    .icon(LucideIcon::CodeXml)
-                                    .label("SQL Console")
-                                    .with_size(ctrl_sz)
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSqlConsole))),
-                            )
-                            .child(
-                                Button::new("wl-ext")
-                                    .icon(LucideIcon::Blocks)
-                                    .label("Browse Extensions & Drivers")
-                                    .with_size(ctrl_sz)
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".to_string())))),
-                            )
-                            .child(
-                                Button::new("wl-settings")
-                                    .icon(LucideIcon::Settings)
-                                    .label("Settings")
-                                    .with_size(ctrl_sz)
-                                    .ghost()
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSettings { section: None }))),
-                            )
-                            .child(
-                                Button::new("wl-term")
-                                    .icon(LucideIcon::SquareTerminal)
-                                    .label("Open Terminal")
-                                    .with_size(ctrl_sz)
-                                    .ghost()
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTerminal))),
-                            )
-                            .child(
-                                Button::new("wl-cust")
-                                    .icon(LucideIcon::SlidersHorizontal)
-                                    .label("Customize Layout")
-                                    .with_size(ctrl_sz)
-                                    .ghost()
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenCustomizeLayout))),
-                            ),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .bg(card)
-                    .child(
-                        h_flex()
-                            .justify_between()
-                            .items_center()
-                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(format!("Installed by Default / Active ({} ext · {} drv · {} themes)", counts.0, counts.1, counts.2)))
-                            .child(
-                                Button::new("wl-mkt-more")
-                                    .icon(LucideIcon::Download)
-                                    .label("Get More")
-                                    .xsmall()
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".to_string())))),
+                                v_flex()
+                                    .flex_1()
+                                    .min_w(px(300.))
+                                    .gap_3()
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child(format!("Quick Start & Packages ({} ext · {} drv · {} thm)", counts.0, counts.1, counts.2)))
+                                            .child(Button::new("wl-mkt-more").icon(LucideIcon::Download).label("Marketplace").with_size(ctrl_sz).ghost().on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenSidebar("extensions".to_string()))))),
+                                    )
+                                    .child(
+                                        v_flex()
+                                            .gap_2()
+                                            .child(
+                                                h_flex()
+                                                    .id("wl-guide-cust")
+                                                    .p_3().gap_3().rounded_md().border_1().border_color(cx.theme().border).bg(cx.theme().background).cursor_pointer()
+                                                    .hover(|s| s.border_color(cx.theme().ring))
+                                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenCustomizeLayout)))
+                                                    .child(Icon::new(LucideIcon::SlidersHorizontal).small().text_color(accent))
+                                                    .child(v_flex().gap_0p5().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(fg).child("Customize Layout, Gaps & Themes")).child(div().text_xs().text_color(muted).child("Tune panel gaps, rounding, volcano tabs, High Contrast & density."))),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .id("wl-guide-term")
+                                                    .p_3().gap_3().rounded_md().border_1().border_color(cx.theme().border).bg(cx.theme().background).cursor_pointer()
+                                                    .hover(|s| s.border_color(cx.theme().ring))
+                                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(WorkbenchActionEvent::OpenTerminal)))
+                                                    .child(Icon::new(LucideIcon::SquareTerminal).small().text_color(Hsla::from(rgba(0xfbbf24ff))))
+                                                    .child(v_flex().gap_0p5().child(div().text_sm().font_weight(FontWeight::MEDIUM).text_color(fg).child("Integrated Shell Terminal")).child(div().text_xs().text_color(muted).child("Run commands directly in the bottom panel with Ctrl+`."))),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_1p5()
+                                                    .flex_wrap()
+                                                    .pt_1()
+                                                    .children(installed.into_iter().take(8).map(|pkg| {
+                                                        let m = pkg.manifest.clone();
+                                                        let icon = resolve_icon(m.display_icon());
+                                                        Button::new(SharedString::from(format!("wl-pkg-{}", m.id)))
+                                                            .icon(icon)
+                                                            .label(m.name.clone())
+                                                            .small()
+                                                            .ghost()
+                                                            .on_click(cx.listener(move |_, _, _, cx| {
+                                                                cx.emit(WorkbenchActionEvent::OpenPackageDetail(m.clone()));
+                                                            }))
+                                                    })),
+                                            ),
+                                    ),
                             ),
                     )
-                    .child(div().text_xs().text_color(muted).child("Click any package below to view its details, welcome guide, contributed icons, and settings. Drivers attach to their parent extension slot."))
+                    // Footer appearance & keymap strip
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .children(installed.into_iter().map(|pkg| {
-                                let m = pkg.manifest.clone();
-                                let icon = resolve_icon(m.display_icon());
-                                let label = format!("{} ({})", m.name, m.kind.label());
-                                Button::new(SharedString::from(format!("wl-pkg-{}", m.id)))
-                                    .icon(icon)
-                                    .label(label)
-                                    .small()
-                                    .ghost()
-                                    .on_click(cx.listener(move |_, _, _, cx| {
-                                        cx.emit(WorkbenchActionEvent::OpenPackageDetail(m.clone()));
-                                    }))
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .gap_3()
-                    .rounded_lg()
-                    .border_1()
-                    .border_color(border)
-                    .bg(card)
-                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(fg).child("Keyboard Profile & Appearance"))
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .children([
-                                KeymapPreset::Standard,
-                                KeymapPreset::Classic,
-                                KeymapPreset::Compact,
-                                KeymapPreset::Grid,
-                                KeymapPreset::Chord,
-                            ].into_iter().map(|kp| {
-                                let selected = prefs.keymap == kp;
-                                let btn = Button::new(SharedString::from(format!("wl-kp-{}", kp.label())))
-                                    .label(kp.label())
-                                    .small();
-                                let btn = if selected { btn.primary() } else { btn.ghost() };
-                                btn.on_click(cx.listener(move |this, _, _, cx| {
-                                    this.store.update(cx, |st, cx| {
-                                        st.prefs.keymap = kp;
-                                        st.prefs.onboarding_done = true;
-                                        st.save_prefs();
-                                        cx.notify();
-                                    });
-                                    cx.emit(WorkbenchActionEvent::PreferencesChanged);
-                                }))
-                            }))
-                            .child(div().w(px(12.)))
+                        v_flex()
+                            .pt_4()
+                            .border_t_1()
+                            .border_color(cx.theme().border)
+                            .gap_2p5()
+                            .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(muted).child("THEME & KEYMAP PROFILE"))
                             .child(
-                                Button::new("wl-mode-dark")
-                                    .icon(LucideIcon::Moon)
-                                    .label("Dark")
-                                    .small()
-                                    .when(prefs.dark_mode, |b| b.primary())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.store.update(cx, |st, cx| {
-                                            st.prefs.dark_mode = true;
-                                            st.prefs.active_theme_id = None;
-                                            st.save_prefs();
-                                            cx.notify();
-                                        });
+                                h_flex()
+                                    .gap_2()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .child(Button::new("wl-mode-dark").icon(LucideIcon::Moon).label("Dark").with_size(ctrl_sz).when(prefs.dark_mode && !prefs.high_contrast && prefs.active_theme_id.is_none(), |b| b.primary()).on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.update(cx, |st, cx| { st.prefs.dark_mode = true; st.prefs.high_contrast = false; st.prefs.active_theme_id = None; st.save_prefs(); cx.notify(); });
                                         cx.emit(WorkbenchActionEvent::PreferencesChanged);
-                                    })),
-                            )
-                            .child(
-                                Button::new("wl-mode-light")
-                                    .icon(LucideIcon::Sun)
-                                    .label("Light")
-                                    .small()
-                                    .when(!prefs.dark_mode, |b| b.primary())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.store.update(cx, |st, cx| {
-                                            st.prefs.dark_mode = false;
-                                            st.prefs.active_theme_id = None;
-                                            st.save_prefs();
-                                            cx.notify();
-                                        });
+                                    })))
+                                    .child(Button::new("wl-mode-hc").icon(LucideIcon::Sparkles).label("High Contrast").with_size(ctrl_sz).when(prefs.dark_mode && prefs.high_contrast && prefs.active_theme_id.is_none(), |b| b.primary()).on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.update(cx, |st, cx| { st.prefs.dark_mode = true; st.prefs.high_contrast = true; st.prefs.active_theme_id = None; st.save_prefs(); cx.notify(); });
                                         cx.emit(WorkbenchActionEvent::PreferencesChanged);
+                                    })))
+                                    .child(Button::new("wl-mode-light").icon(LucideIcon::Sun).label("Light").with_size(ctrl_sz).when(!prefs.dark_mode && prefs.active_theme_id.is_none(), |b| b.primary()).on_click(cx.listener(|this, _, _, cx| {
+                                        this.store.update(cx, |st, cx| { st.prefs.dark_mode = false; st.prefs.high_contrast = false; st.prefs.active_theme_id = None; st.save_prefs(); cx.notify(); });
+                                        cx.emit(WorkbenchActionEvent::PreferencesChanged);
+                                    })))
+                                    .child(div().w(px(1.)).h(px(18.)).bg(cx.theme().border))
+                                    .children([
+                                        KeymapPreset::Standard,
+                                        KeymapPreset::Classic,
+                                        KeymapPreset::Compact,
+                                        KeymapPreset::Grid,
+                                        KeymapPreset::Chord,
+                                    ].into_iter().map(|kp| {
+                                        let selected = prefs.keymap == kp;
+                                        Button::new(SharedString::from(format!("wl-kp-{}", kp.label())))
+                                            .label(kp.label())
+                                            .with_size(ctrl_sz)
+                                            .when(selected, |b| b.primary())
+                                            .when(!selected, |b| b.ghost())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.store.update(cx, |st, cx| {
+                                                    st.prefs.keymap = kp;
+                                                    st.prefs.onboarding_done = true;
+                                                    st.save_prefs();
+                                                    cx.notify();
+                                                });
+                                                cx.emit(WorkbenchActionEvent::PreferencesChanged);
+                                            }))
                                     })),
                             ),
                     ),
@@ -1227,9 +1184,16 @@ impl Panel for InspectorPanel {
 
 impl Render for InspectorPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (focused, radius, ring_px, gap_px, gapped) = {
+        let (focused, radius, ring_px, gap_px, gapped, is_empty) = {
             let st = self.store.read(cx);
-            (st.focused_pane == "right", st.prefs.radius_px, st.prefs.focus_ring_px, st.prefs.dock_gap_px, st.prefs.gapped_mode)
+            (
+                st.focused_pane == "right",
+                st.prefs.radius_px,
+                st.prefs.focus_ring_px,
+                st.prefs.dock_gap_px,
+                st.prefs.gapped_mode,
+                matches!(st.inspector, InspectorPayload::Message { .. }),
+            )
         };
         let border = cx.theme().border;
         let frame_border = if focused && ring_px > 0.0 { cx.theme().ring } else { border };
@@ -1252,26 +1216,41 @@ impl Render for InspectorPanel {
             .overflow_hidden()
             .child(
                 h_flex()
-                    .px_2()
-                    .py_1p5()
+                    .h(px(36.))
+                    .px_3()
                     .bg(cx.theme().tab_bar)
                     .border_b_1()
                     .border_color(border)
                     .items_center()
                     .justify_between()
-                    .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(muted).truncate().child(self.heading.clone()))
-                    .child(
-                        Button::new("ins-copy")
-                            .icon(LucideIcon::Copy)
-                            .tooltip("Copy inspected content")
-                            .ghost()
-                            .xsmall()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(this.editor.read(cx).value().to_string()));
-                            })),
-                    ),
+                    .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().foreground).truncate().child(if is_empty { "INSPECTOR".to_string() } else { self.heading.clone() }))
+                    .when(!is_empty, |el| {
+                        el.child(
+                            Button::new("ins-copy")
+                                .icon(LucideIcon::Copy)
+                                .tooltip("Copy inspected content")
+                                .ghost()
+                                .small()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(this.editor.read(cx).value().to_string()));
+                                })),
+                        )
+                    }),
             )
-            .child(div().flex_1().min_h_0().size_full().child(Editor::new(&self.editor).size_full().readonly(true).bordered(false))))
+            .child(if is_empty {
+                v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .p_6()
+                    .gap_2p5()
+                    .child(Icon::new(LucideIcon::Braces).large().text_color(muted))
+                    .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(cx.theme().foreground).child("Object Inspector"))
+                    .child(div().text_xs().text_color(muted).text_center().child("Select any table cell, row, column, index, or foreign key to inspect full formatted JSON and values."))
+                    .into_any_element()
+            } else {
+                div().flex_1().min_h_0().size_full().child(Editor::new(&self.editor).size_full().readonly(true).bordered(false)).into_any_element()
+            }))
     }
 }
 

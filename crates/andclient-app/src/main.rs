@@ -34,7 +34,7 @@ use panels::{
 };
 use sidebar::PrimarySideBarPanel;
 use state::{
-    DependencyDenial, InstallOutcome, WorkbenchStore, apply_cobalt_volcano_theme, control_size,
+    DependencyDenial, InstallOutcome, WorkbenchStore, apply_workbench_theme, control_size,
     parse_hex_color, sync_theme_tokens,
 };
 use std::collections::BTreeMap;
@@ -103,12 +103,12 @@ struct WorkbenchShell {
 impl WorkbenchShell {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let store = cx.new(|_| WorkbenchStore::load());
-        let (initial_dark, initial_radius, volcano, gapped, initial_palette) = {
+        let (initial_dark, initial_hc, initial_radius, volcano, gapped, initial_palette) = {
             let st = store.read(cx);
-            (st.prefs.dark_mode, st.prefs.radius_px, st.prefs.volcano_tabs, st.prefs.gapped_mode, st.active_theme_palette())
+            (st.prefs.dark_mode, st.prefs.high_contrast, st.prefs.radius_px, st.prefs.volcano_tabs, st.prefs.gapped_mode, st.active_theme_palette())
         };
         Theme::change(if initial_dark { ThemeMode::Dark } else { ThemeMode::Light }, None, cx);
-        apply_cobalt_volcano_theme(initial_dark, initial_radius, cx);
+        apply_workbench_theme(initial_dark, initial_hc, initial_radius, cx);
         if let Some(pal) = initial_palette {
             Self::apply_palette_tokens(&pal, cx);
         }
@@ -291,12 +291,12 @@ impl WorkbenchShell {
     }
 
     fn sync_visual_prefs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (dark, radius, volcano, gapped, pal) = {
+        let (dark, hc, radius, volcano, gapped, pal) = {
             let st = self.store.read(cx);
-            (st.prefs.dark_mode, st.prefs.radius_px, st.prefs.volcano_tabs, st.prefs.gapped_mode, st.active_theme_palette())
+            (st.prefs.dark_mode, st.prefs.high_contrast, st.prefs.radius_px, st.prefs.volcano_tabs, st.prefs.gapped_mode, st.active_theme_palette())
         };
         Theme::change(if dark { ThemeMode::Dark } else { ThemeMode::Light }, Some(window), cx);
-        apply_cobalt_volcano_theme(dark, radius, cx);
+        apply_workbench_theme(dark, hc, radius, cx);
         if let Some(p) = pal {
             Self::apply_palette_tokens(&p, cx);
         }
@@ -687,7 +687,12 @@ impl WorkbenchShell {
     fn toggle_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_popovers();
         self.store.update(cx, |st, _| {
-            st.prefs.dark_mode = !st.prefs.dark_mode;
+            // Cycle: Dark Cobalt -> High Contrast -> Light -> Dark Cobalt
+            match (st.prefs.dark_mode, st.prefs.high_contrast) {
+                (true, false) => { st.prefs.dark_mode = true; st.prefs.high_contrast = true; st.prefs.theme_name = "High Contrast".into(); }
+                (true, true) => { st.prefs.dark_mode = false; st.prefs.high_contrast = false; st.prefs.theme_name = "Daylight Cobalt".into(); }
+                _ => { st.prefs.dark_mode = true; st.prefs.high_contrast = false; st.prefs.theme_name = "Volcano Cobalt".into(); }
+            }
             st.prefs.active_theme_id = None;
             st.save_prefs();
         });
@@ -717,11 +722,28 @@ impl WorkbenchShell {
     }
 
     fn render_activity_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let dynamic_items = self.store.read(cx).registry.contributed_activities(ActivityLocation::Primary);
+        let (dynamic_items, prefs, focused_left) = {
+            let st = self.store.read(cx);
+            (
+                st.registry.contributed_activities(ActivityLocation::Primary),
+                st.prefs.clone(),
+                st.focused_pane == "left",
+            )
+        };
         let left_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Left);
-        let border = cx.theme().border;
-        let bg = cx.theme().tab_bar;
-        let accent = cx.theme().primary;
+        let gapped = prefs.gapped_mode;
+        let gap_half = if gapped { prefs.dock_gap_px * 0.5 } else { 0.0 };
+        let radius = prefs.radius_px;
+        let ring_px = prefs.focus_ring_px;
+        let border_w = px(if focused_left && ring_px > 0.0 { ring_px } else { 1.0 });
+        let border_col = if focused_left && ring_px > 0.0 { cx.theme().ring } else { cx.theme().border };
+        let divider_col = cx.theme().border;
+        let bg = cx.theme().sidebar;
+        let active_box_col = if prefs.high_contrast && prefs.dark_mode {
+            Hsla::from(rgba(0xf59e0bff)) // crisp amber active icon frame
+        } else {
+            cx.theme().ring
+        };
 
         let mut rail_entries: Vec<(String, LucideIcon, String, Hsla)> = vec![
             ("explorer".into(), LucideIcon::FolderTree, "Explorer — Workspace & Active Packages".into(), Hsla::from(rgba(0x60a5faff))),
@@ -740,50 +762,73 @@ impl WorkbenchShell {
             rail_entries.push((entry.item.id, resolve_icon(&entry.item.icon), if entry.item.tooltip.is_empty() { entry.item.label } else { entry.item.tooltip }, color));
         }
 
-        v_flex()
-            .w(px(48.))
+        // Attached to Primary Side Bar as ONE unified left rounded panel when open;
+        // standalone fully-rounded panel when the side bar is closed.
+        div()
             .h_full()
-            .bg(bg)
-            .border_r_1()
-            .border_color(border)
-            .py_2()
-            .items_center()
-            .justify_between()
+            .when(gapped, |el| el.py(px(gap_half)).pl(px(gap_half)).when(!left_open, |e| e.pr(px(gap_half))))
+            .bg(cx.theme().background)
             .child(
-                v_flex().gap_1p5().items_center().children(rail_entries.into_iter().map(|(id, icon, tip, tint)| {
-                    let active = left_open && self.active_rail == id;
-                    let key = id.clone();
-                    h_flex()
-                        .relative()
-                        .w(px(48.))
-                        .justify_center()
-                        .items_center()
-                        .when(active, |el| el.child(div().absolute().left_0().top(px(4.)).bottom(px(4.)).w(px(3.)).bg(accent).rounded_r_sm()))
-                        .child(
+                v_flex()
+                    .w(px(50.))
+                    .h_full()
+                    .bg(bg)
+                    .when(left_open, |el| {
+                        el.when(gapped, |e| e.rounded_l(px(radius)))
+                            .border_t(border_w)
+                            .border_l(border_w)
+                            .border_b(border_w)
+                            .border_r_1()
+                            .border_color(border_col)
+                    })
+                    .when(!left_open, |el| {
+                        el.when(gapped, |e| e.rounded(px(radius)))
+                            .border(border_w)
+                            .border_color(border_col)
+                    })
+                    .overflow_hidden()
+                    .py_2p5()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        v_flex().gap_2().items_center().children(rail_entries.into_iter().map(|(id, icon, tip, tint)| {
+                            let active = left_open && self.active_rail == id;
+                            let key = id.clone();
                             div()
-                                .rounded_md()
-                                .when(active, |el| el.bg(Hsla::from(rgba(0x2563eb26))))
+                                .size(px(36.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(active, |el| {
+                                    el.bg(active_box_col.opacity(0.14))
+                                        .border_1()
+                                        .border_color(active_box_col)
+                                })
+                                .when(!active, |el| {
+                                    el.hover(|s| s.bg(divider_col.opacity(0.28)))
+                                })
                                 .child(
                                     Button::new(SharedString::from(format!("rail-{key}")))
-                                        .icon(Icon::new(icon).text_color(if active { tint } else { cx.theme().muted_foreground }))
+                                        .icon(Icon::new(icon).text_color(if active { if prefs.high_contrast && prefs.dark_mode { Hsla::from(rgba(0xffffffff)) } else { tint } } else { cx.theme().muted_foreground }))
                                         .tooltip(tip)
                                         .ghost()
                                         .small()
                                         .on_click(cx.listener(move |this, _, window, cx| this.click_activity_item(key.clone(), window, cx))),
-                                ),
-                        )
-                })),
-            )
-            .child(
-                v_flex().gap_1p5().items_center()
-                    .child(Button::new("rail-term").icon(Icon::new(LucideIcon::SquareTerminal).text_color(Hsla::from(rgba(0xfbbf24ff)))).tooltip("New Terminal").ghost().small().on_click(cx.listener(|this, _, window, cx| this.open_terminal_tab(window, cx))))
-                    .child(Button::new("rail-theme").icon(if self.store.read(cx).prefs.dark_mode { LucideIcon::Sun } else { LucideIcon::Moon }).tooltip("Toggle Dark / Light").ghost().small().on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))))
-                    .child(Button::new("rail-gear").icon(LucideIcon::Settings).tooltip("Manage — Settings, Themes, Layout").ghost().small().on_click(cx.listener(|this, _, _, cx| {
-                        this.menu_open = false;
-                        this.customize_open = false;
-                        this.gear_open = !this.gear_open;
-                        cx.notify();
-                    }))),
+                                )
+                        })),
+                    )
+                    .child(
+                        v_flex().gap_1p5().items_center()
+                            .child(Button::new("rail-term").icon(Icon::new(LucideIcon::SquareTerminal).text_color(Hsla::from(rgba(0xfbbf24ff)))).tooltip("New Terminal (⌃`)").ghost().small().on_click(cx.listener(|this, _, window, cx| this.open_terminal_tab(window, cx))))
+                            .child(Button::new("rail-theme").icon(if prefs.dark_mode { if prefs.high_contrast { LucideIcon::Sparkles } else { LucideIcon::Sun } } else { LucideIcon::Moon }).tooltip("Cycle Theme: Dark / High Contrast / Light (⌘⇧L)").ghost().small().on_click(cx.listener(|this, _, window, cx| this.toggle_theme(window, cx))))
+                            .child(Button::new("rail-gear").icon(LucideIcon::Settings).tooltip("Manage — Settings, Themes, Layout").ghost().small().on_click(cx.listener(|this, _, _, cx| {
+                                this.menu_open = false;
+                                this.customize_open = false;
+                                this.gear_open = !this.gear_open;
+                                cx.notify();
+                            }))),
+                    ),
             )
     }
 
@@ -899,6 +944,10 @@ impl WorkbenchShell {
                         .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(cx.theme().muted_foreground).child("PANEL GAPS, ROUNDING & VOLCANO TABS"))
                         .child(Switch::new("cu-gap-on").checked(prefs.gapped_mode).label("Outer panel gaps").on_click(cx.listener(|this, c, window, cx| { this.store.update(cx, |st, _| { st.prefs.gapped_mode = *c; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
                         .child(Switch::new("cu-volc").checked(prefs.volcano_tabs).label("Curved volcano active tabs").on_click(cx.listener(|this, c, window, cx| { this.store.update(cx, |st, _| { st.prefs.volcano_tabs = *c; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
+                        .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Theme:"))
+                            .child(Button::new("cut-dark").label("Dark").small().when(prefs.dark_mode && !prefs.high_contrast && prefs.active_theme_id.is_none(), |b| b.primary()).on_click(cx.listener(|this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.dark_mode = true; st.prefs.high_contrast = false; st.prefs.active_theme_id = None; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
+                            .child(Button::new("cut-hc").label("High Contrast").small().when(prefs.dark_mode && prefs.high_contrast && prefs.active_theme_id.is_none(), |b| b.primary()).on_click(cx.listener(|this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.dark_mode = true; st.prefs.high_contrast = true; st.prefs.active_theme_id = None; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))
+                            .child(Button::new("cut-light").label("Light").small().when(!prefs.dark_mode && prefs.active_theme_id.is_none(), |b| b.primary()).on_click(cx.listener(|this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.dark_mode = false; st.prefs.high_contrast = false; st.prefs.active_theme_id = None; st.save_prefs(); }); this.sync_visual_prefs(window, cx); }))))
                         .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Panel Gap:"))
                             .children([0.0f32, 2.0, 4.0, 6.0, 8.0].into_iter().map(|g| Button::new(SharedString::from(format!("cug-{g}"))).label(format!("{g:.0}")).small().when((prefs.dock_gap_px - g).abs() < 0.1, |b| b.primary()).on_click(cx.listener(move |this, _, window, cx| { this.store.update(cx, |st, _| { st.prefs.dock_gap_px = g; st.prefs.gapped_mode = g > 0.0; st.save_prefs(); }); this.sync_visual_prefs(window, cx); })))))
                         .child(h_flex().gap_1().items_center().flex_wrap().child(div().text_xs().text_color(cx.theme().muted_foreground).child("Rounding (panels + tabs):"))
@@ -1134,6 +1183,12 @@ impl WorkbenchShell {
 
 impl Render for WorkbenchShell {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(left_px) = self.dock_area.read(cx).dock_size(DockPlacement::Left) {
+            let w: f32 = left_px.into();
+            if (self.store.read(cx).left_panel_width - w).abs() > 1.0 {
+                self.store.update(cx, |st, _| st.left_panel_width = w);
+            }
+        }
         let (active_label, active_conn_sess, engine_tag, eng_fg, eng_bg, active_sess, keymap_label, counts, left_status, right_status, rss_mb, prefs) = {
             let st = self.store.read(cx);
             let conn = st.active_connection();
